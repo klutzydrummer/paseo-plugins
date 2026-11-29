@@ -9,6 +9,8 @@ export const SEED_CAP_CHARS = 40_000;
 export const TOOL_RESULT_CAP = 500;
 export const TOOL_INPUT_CAP = 300;
 export const LOOP_GUARD_MS = 10 * 60 * 1000;
+/** A seed attempt that has not finished after this long is treated as dead, so "inflight" cannot wedge an agent. */
+export const INFLIGHT_MAX_MS = 20 * 60 * 1000;
 export const DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const HANDOFF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const READ_PIECE = "20k";
@@ -140,6 +142,9 @@ export interface RotationOptions {
   log?: (msg: string) => void;
   landingTimeoutMs?: number;
   landingPollMs?: number;
+  /** Extra landing waits after a "not landed" timeout (default 3), each preceded by a doubling backoff. */
+  landingRetries?: number;
+  landingBackoffMs?: number;
   capChars?: number;
 }
 
@@ -166,7 +171,15 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
   const pendingDir = `${o.dir}/pending`;
   const handoffDir = `${o.dir}/handoff`;
   const deltaDir = `${o.dir}/delta`;
-  const inflight = new Set<string>();
+  const inflightSince = new Map<string, number>();
+  // An entry older than INFLIGHT_MAX_MS is stale (a hung dep), not a live attempt.
+  const isInflight = (id: string) => {
+    const at = inflightSince.get(id);
+    if (at === undefined) return false;
+    if (now() - at < INFLIGHT_MAX_MS) return true;
+    inflightSince.delete(id);
+    return false;
+  };
   const lastSeedAt = new Map<string, number>();
   const unlink = (f: string) => {
     try {
@@ -252,22 +265,22 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       const rec = readJson(handoffDir, agentId);
       return typeof rec?.text === "string" && now() - rec.at <= HANDOFF_MAX_AGE_MS ? rec.text : null;
     },
-    busy: (agentId: string) => inflight.has(agentId),
+    busy: (agentId: string) => isInflight(agentId),
     pendingIds: () => names(pendingDir).filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)),
     /** Finish seeds interrupted by a restart. Skips agents that are running. */
     async resumePending(): Promise<number> {
       let done = 0;
       for (const id of this.pendingIds()) {
         const p = readJson(pendingDir, id) as Pending | null;
-        if (!p || inflight.has(id) || (await deps.getStatus(id)) === "running") continue;
-        inflight.add(id);
+        if (!p || isInflight(id) || (await deps.getStatus(id)) === "running") continue;
+        inflightSince.set(id, now());
         try {
           await deliver(id, p);
           done++;
         } catch (e) {
           log(`resume of pending seed for ${id.slice(0, 8)} failed: ${(e as Error).message}`);
         } finally {
-          inflight.delete(id);
+          inflightSince.delete(id);
         }
       }
       return done;
@@ -277,19 +290,29 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       if (!info.enabled) return "skip:disabled";
       if (info.provider !== "claude") return "skip:non-claude";
       if (!isValidAgentId(agentId)) return "failed";
-      if (inflight.has(agentId)) return "skip:inflight";
+      if (isInflight(agentId)) return "skip:inflight";
       const last = lastSeedAt.get(agentId);
       if (last !== undefined && now() - last < LOOP_GUARD_MS) return "skip:loop-guard";
-      inflight.add(agentId);
+      inflightSince.set(agentId, now());
       try {
         // Landing = status leaves "error" and settles. "running" means a turn already started: never clear under it.
-        const deadline = now() + (o.landingTimeoutMs ?? 120_000);
+        // A reload that has not landed is waited for again a bounded number of times (backoff doubles) before giving up.
+        let retriesLeft = o.landingRetries ?? 3;
+        let backoff = o.landingBackoffMs ?? 30_000;
+        let deadline = now() + (o.landingTimeoutMs ?? 120_000);
         let status: string | undefined;
         for (;;) {
           status = await deps.getStatus(agentId);
           if (status === "idle") break;
           if (status === "running") return "skip:busy";
-          if (now() >= deadline) return "skip:not-landed";
+          if (now() >= deadline) {
+            if (retriesLeft-- <= 0) return "skip:not-landed";
+            log(`${agentId.slice(0, 8)} rotation seed: not landed, retrying in ${backoff} ms (${retriesLeft} left)`);
+            await sleep(backoff);
+            backoff *= 2;
+            deadline = now() + (o.landingTimeoutMs ?? 120_000);
+            continue;
+          }
           await sleep(o.landingPollMs ?? 500);
         }
         lastSeedAt.set(agentId, now());
@@ -312,7 +335,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
         log(`${agentId.slice(0, 8)} rotation seed failed: ${(e as Error).message}`);
         return "failed";
       } finally {
-        inflight.delete(agentId);
+        inflightSince.delete(agentId);
       }
     },
   };

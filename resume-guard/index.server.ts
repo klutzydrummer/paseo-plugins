@@ -25,7 +25,9 @@ import { DEFAULT_ROTATION_EXEMPT_MINUTES, DEFAULT_THRESHOLD_TOKENS, resumeGuardS
 // status "error". One such refresh per agent is allowed when its recent timeline carries a CLI limit notice, then
 // blocked again for rotationExemptMinutes. Evidence is the agent lastError, else a bounded (5 s) timeline tail, not a ZeroSub RPC: the plugin SDK has no
 // documented plugin-to-plugin call. allowedAt is kept in memory and in a small state file so a daemon restart
-// does not grant a second exemption.
+// does not grant a second exemption. A hook cannot see whether the allowed open landed, so a refresh still in
+// "error" with limit evidence within RETRY_WINDOW_MS of an allow is re-allowed (max RETRY_MAX times, retry count in
+// memory only); after that window the one-shot is spent and the 30-min limit applies.
 //
 // Known limit: a throw from agent.open.before surfaces to the client as the generic
 // "Plugin resume-guard agent.open.before failed: <message>" failure text, not a custom deny message. The whole
@@ -36,6 +38,10 @@ const STATE_FILE = path.join(
   "resume-guard",
   "rotation-allowed.json",
 );
+// A refresh that is still in status "error" within this long of an allow means the allowed open did not land: allow it
+// again, at most RETRY_MAX times per allow, so a genuinely stuck agent cannot loop.
+const RETRY_WINDOW_MS = 10 * 60_000;
+const RETRY_MAX = 2;
 const EVIDENCE_TIMELINE_ITEMS = 20;
 // The hook RPC times out at 30 s, so the timeline read is capped well below that.
 const EVIDENCE_TIMELINE_TIMEOUT_MS = 5_000;
@@ -115,6 +121,7 @@ export default function contribute(
   evidenceTimeoutMs: number = EVIDENCE_TIMELINE_TIMEOUT_MS,
 ) {
   const allowedAt = loadAllowedAt(stateFile);
+  const retries = new Map<string, number>(); // re-allows used since the last fresh allow (memory only: a restart resets)
   const settingsHandle = server.registerSettings(resumeGuardSettings);
 
   async function thresholdTokens(): Promise<number> {
@@ -174,10 +181,22 @@ export default function contribute(
         lastAllowedAt: allowedAt.get(request.agentId),
         now,
         windowMs: await rotationWindowMs(),
+        retryWindowMs: RETRY_WINDOW_MS,
+        retries: retries.get(request.agentId) ?? 0,
+        maxRetries: RETRY_MAX,
       });
       if (allowed) {
-        allowedAt.set(request.agentId, now);
-        saveAllowedAt(stateFile, allowedAt);
+        const last = allowedAt.get(request.agentId);
+        const windowMs = await rotationWindowMs();
+        if (last !== undefined && now - last < windowMs) {
+          // Re-arm: keep the original timestamp so the 30-min limit still counts from the first allow.
+          retries.set(request.agentId, (retries.get(request.agentId) ?? 0) + 1);
+          console.log(`[resume-guard] ${request.agentId.slice(0, 8)} rotation re-allow: previous allow did not land`);
+        } else {
+          retries.delete(request.agentId);
+          allowedAt.set(request.agentId, now);
+          saveAllowedAt(stateFile, allowedAt);
+        }
         console.log(rotationLogLine(request.agentId, tokens));
         return undefined;
       }

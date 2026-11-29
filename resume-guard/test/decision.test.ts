@@ -118,6 +118,14 @@ test("shouldAllowRotation: allows once, denies within the window, allows after i
   assert.equal(rot({ lastAllowedAt: 1_000_000 - 1_800_000 }), true);
 });
 
+test("shouldAllowRotation: re-arms within the retry window up to the cap", () => {
+  const retry = { retryWindowMs: 600_000, maxRetries: 2 };
+  assert.equal(rot({ lastAllowedAt: 1_000_000 - 60_000, ...retry, retries: 0 }), true);
+  assert.equal(rot({ lastAllowedAt: 1_000_000 - 60_000, ...retry, retries: 2 }), false);
+  assert.equal(rot({ lastAllowedAt: 1_000_000 - 700_000, ...retry, retries: 0 }), false);
+  assert.equal(rot({ lastAllowedAt: 1_000_000 - 60_000, ...retry, retries: 0, limitEvidence: false }), false);
+});
+
 test("shouldAllowRotation: denies resume/import/create, non-error, archived, no evidence", () => {
   for (const reason of ["resume", "import", "create"]) assert.equal(rot({ reason }), false);
   assert.equal(rot({ status: "idle" }), false);

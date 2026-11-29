@@ -1,6 +1,6 @@
 // Injection tests: drive contribute() with a fake server context and a fake Paseo SDK, exercising the
 // real hook path (settings read -> snapshot read -> decision -> throw or allow). Run: npm test.
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -156,18 +156,67 @@ test("cleanup removes the hook", () => {
 const rotating = (extra: Parameters<typeof harness>[0] = {}) =>
   harness({ status: "error", lastUsage: { contextWindowUsedTokens: 86_000 }, reason: "refresh", timelineTexts: [LIMIT_TEXT], ...extra });
 
-test("rotation: error + refresh + limit notice allowed once, second within the window denied", async () => {
-  const h = rotating();
-  assert.equal(await h.run(), undefined);
-  await assert.rejects(h.run(), /may not be opened/);
+// Controllable clock for the retry-window tests.
+function clock(start = 1_000_000_000_000) {
+  let t = start;
+  mock.method(Date, "now", () => t);
+  return { advance: (ms: number) => void (t += ms), restore: () => mock.restoreAll() };
+}
+const MIN = 60_000;
+
+test("rotation: allow survives a failed reload: still-errored refresh shortly after is re-allowed, then the cap denies", async () => {
+  const c = clock();
+  try {
+    const h = rotating();
+    assert.equal(await h.run(), undefined); // allowed, but the reload never lands (status stays "error")
+    c.advance(4 * MIN);
+    assert.equal(await h.run(), undefined); // retry 1
+    c.advance(MIN);
+    assert.equal(await h.run(), undefined); // retry 2
+    c.advance(MIN);
+    await assert.rejects(h.run(), /may not be opened/); // cap reached: a stuck agent cannot loop
+  } finally {
+    c.restore();
+  }
 });
 
-test("rotation: allowedAt persists in the state file across plugin restarts", async () => {
-  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rg-test-")), "state.json");
-  const a = rotating({ stateFile });
-  assert.equal(await a.run(), undefined);
-  const b = rotating({ stateFile });
-  await assert.rejects(b.run(), /may not be opened/);
+test("rotation: allow is consumed once the open succeeded (error again after the retry window is blocked)", async () => {
+  const c = clock();
+  try {
+    const h = rotating();
+    assert.equal(await h.run(), undefined);
+    c.advance(11 * MIN); // the open landed and the agent ran; it hit the limit again later
+    await assert.rejects(h.run(), /may not be opened/);
+    c.advance(30 * MIN); // 30-min per-agent limit for successful refreshes unchanged
+    assert.equal(await h.run(), undefined);
+  } finally {
+    c.restore();
+  }
+});
+
+test("rotation: a retry needs limit evidence, non-limit errors stay blocked", async () => {
+  const c = clock();
+  try {
+    const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rg-test-")), "state.json");
+    assert.equal(await rotating({ stateFile }).run(), undefined);
+    c.advance(MIN);
+    const bad = rotating({ stateFile, timelineTexts: ["TypeError: boom"], lastError: "ECONNRESET" });
+    await assert.rejects(bad.run(), /may not be opened/);
+  } finally {
+    c.restore();
+  }
+});
+
+test("rotation: allowedAt persists in the state file across plugin restarts (after the retry window)", async () => {
+  const c = clock();
+  try {
+    const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rg-test-")), "state.json");
+    assert.equal(await rotating({ stateFile }).run(), undefined);
+    c.advance(11 * MIN);
+    await assert.rejects(rotating({ stateFile }).run(), /may not be opened/);
+  } finally {
+    c.restore();
+  }
 });
 
 test("rotation: allowed again once the window has passed (0 minutes)", async () => {

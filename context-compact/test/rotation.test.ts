@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildDelta, buildSeed, createRotation, LOOP_GUARD_MS, DELTA_MAX_AGE_MS, type RotationFs } from "../shared/rotation.ts";
+import { buildDelta, buildSeed, createRotation, LOOP_GUARD_MS, DELTA_MAX_AGE_MS, INFLIGHT_MAX_MS, type RotationFs } from "../shared/rotation.ts";
 
 const ID = "aaaaaaaa-1111-2222-3333-444444444444";
 const row = (type: string, content: unknown, extra: object = {}) => JSON.stringify({ type, message: { content }, ...extra });
@@ -131,6 +131,44 @@ test("never landed: times out without sending", async () => {
   const { rot, log } = harness({ status: () => "error" });
   assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "skip:not-landed");
   assert.deepEqual(log, []);
+});
+
+test("not landed: retries with backoff, then seeds once the agent lands", async () => {
+  const { fs, log } = harness();
+  // 120 s landing timeout + 30 s backoff pass before the status turns idle (the fake sleep advances the clock)
+  const rot = createRotation({
+    sendClear: async (id) => void log.push(`clear:${id}`), waitIdle: async () => {},
+    sendText: async (id) => void log.push(`text:${id}`),
+    getStatus: async () => (fs.t.now - 1_000_000 > 150_000 ? "idle" : "error"),
+    readTranscript: async () => "",
+    sleep: async (ms) => { fs.t.now += ms; },
+  }, { dir: "/s", fs, now: () => fs.t.now });
+  assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "seeded");
+  assert.equal(log[0], `clear:${ID}`);
+});
+
+test("not landed: gives up after the bounded retries and releases inflight", async () => {
+  const { rot, log } = harness({ status: () => "error" });
+  assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "skip:not-landed");
+  assert.equal(rot.busy(ID), false);
+  assert.deepEqual(log, []);
+});
+
+test("inflight expires: a hung attempt does not wedge the agent forever", async () => {
+  const { fs, log } = harness();
+  const rot = createRotation({
+    sendClear: async (id) => void log.push(`clear:${id}`), waitIdle: async () => {},
+    sendText: async (id) => void log.push(`text:${id}`),
+    getStatus: async (id) => (log.includes("hung") ? "idle" : (log.push("hung"), await new Promise<never>(() => {}))),
+    readTranscript: async () => "",
+  }, { dir: "/s", fs, now: () => fs.t.now });
+  void rot.onReloaded(ID, { provider: "claude", enabled: true }); // never settles
+  await new Promise((r) => setImmediate(r));
+  assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "skip:inflight");
+  assert.equal(rot.busy(ID), true);
+  fs.t.now += INFLIGHT_MAX_MS + 1;
+  assert.equal(rot.busy(ID), false);
+  assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "seeded");
 });
 
 test("dedupe: concurrent call skipped; second within 10 min skipped; allowed after", async () => {

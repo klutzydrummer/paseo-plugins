@@ -71,12 +71,23 @@ export interface RotationInput {
   lastAllowedAt: number | undefined;
   now: number;
   windowMs: number;
+  /**
+   * Re-arm: a hook cannot see whether the allowed open landed, but an agent still in "error" with limit evidence shortly
+   * after an allow means it did not. Such a refresh is allowed again while it is within `retryWindowMs` of the last allow
+   * and fewer than `maxRetries` re-allows were used. Omit to keep the plain one-shot behaviour.
+   */
+  retryWindowMs?: number;
+  retries?: number;
+  maxRetries?: number;
 }
 
 /** Allow exactly when a refresh of a non-archived errored agent has limit evidence and no rotation allow happened within the window. */
 export function shouldAllowRotation(input: RotationInput): boolean {
   if (input.reason !== "refresh" || input.status !== "error" || input.archived || !input.limitEvidence) return false;
-  return input.lastAllowedAt === undefined || input.now - input.lastAllowedAt >= input.windowMs;
+  if (input.lastAllowedAt === undefined) return true;
+  const since = input.now - input.lastAllowedAt;
+  if (since >= input.windowMs) return true;
+  return since < (input.retryWindowMs ?? 0) && (input.retries ?? 0) < (input.maxRetries ?? 0);
 }
 
 export function rotationLogLine(agentId: string, tokens: number | undefined): string {
