@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   CLOSE_DEBOUNCE_MS, DEFAULT_DELAY_MS, POLL_MS, STARTUP_GRACE_MS, childErrorText, clearOnSuccess, incidentKey,
-  isNormalFinish, isWorker, parentOf, parentToAlert, parseDelay, reminderText, shouldNudge, trimReported,
+  isNormalFinish, isWorker, parentOf, parentToAlert, parseDelay, reminderText, seedOnFirstPass, shouldNudge, trimReported,
   type ChildState, type IncidentKind, type Labels, type Reported,
 } from "./shared/decision";
 
@@ -152,12 +152,14 @@ export default function contribute(server: PluginServerContext) {
     closeTimers.set(agent.id, t);
   });
 
+  let firstPass = true; // the first poll only records incidents already present at load
   // Safety net: catches a status that no hook reported (e.g. error set outside a turn).
   const poll = setInterval(async () => {
     if (!api) return;
     const paseo = api;
     try {
       const page = await paseo.agents.list();
+      let seeded = false;
       for (const { agent } of page.entries) {
         if (agent.archivedAt || archived.has(agent.id)) continue;
         const a = agent as unknown as { parentAgentId?: string | null; background?: boolean; labels?: Labels; title?: string | null; cwd?: string | null; lastError?: unknown };
@@ -167,11 +169,15 @@ export default function contribute(server: PluginServerContext) {
         const status = String(agent.status);
         if (status === "error") {
           const e = a.lastError as { message?: string } | string | null | undefined;
+          if (seedOnFirstPass(reported, agent.id, "error-status", firstPass)) { seeded = true; continue; }
           await nudge(paseo, agent.id, parent, "error-status", null, typeof e === "string" ? e : e?.message ?? null);
         } else if (status === "closed" && !isNormalFinish(states.get(agent.id), false)) {
+          if (seedOnFirstPass(reported, agent.id, "closed", firstPass)) { seeded = true; continue; }
           await nudge(paseo, agent.id, parent, "closed", null);
         }
       }
+      if (seeded) saveReported(reported);
+      firstPass = false;
     } catch (e) { console.error("[idle-worker-reminder] poll failed:", (e as Error)?.message ?? e); }
   }, POLL_MS);
   poll.unref?.();

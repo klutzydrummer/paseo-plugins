@@ -75,6 +75,16 @@ export function shouldNudge(reported: Reported, id: string, kind: IncidentKind, 
   return false;
 }
 
+/**
+ * First poll after plugin load: record an already-present incident without sending, so only incidents that start
+ * after load nudge. Returns true when it seeded (caller must not send). Never overwrites an existing record.
+ */
+export function seedOnFirstPass(reported: Reported, id: string, kind: IncidentKind, firstPass: boolean): boolean {
+  if (!firstPass) return false;
+  if (reported[id] === undefined) reported[id] = incidentKey(kind, null);
+  return true;
+}
+
 /** A successful turn ends the incident. */
 export function clearOnSuccess(reported: Reported, id: string): void { delete reported[id]; }
 

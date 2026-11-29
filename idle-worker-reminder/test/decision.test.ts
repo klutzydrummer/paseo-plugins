@@ -52,3 +52,15 @@ test("childErrorText", () => {
   assert.ok(!t.includes("x".repeat(301)));
   assert.match(childErrorText({ id: "i", title: null, kind: "closed" }), /\(untitled\): it closed or its process died/);
 });
+
+import { seedOnFirstPass } from "../shared/decision.ts";
+test("seedOnFirstPass records without sending on the first pass only", () => {
+  const r: Record<string, string> = {};
+  assert.ok(seedOnFirstPass(r, "old", "error-status", true));
+  assert.ok(!shouldNudge(r, "old", "error-status", null));
+  assert.ok(!seedOnFirstPass(r, "new", "error-status", false));
+  assert.equal(r.new, undefined);
+  r.k = "failed:t1";
+  seedOnFirstPass(r, "k", "closed", true);
+  assert.equal(r.k, "failed:t1");
+});
