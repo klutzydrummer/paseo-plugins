@@ -1,6 +1,6 @@
 {
   "id": "idle-worker-reminder",
   "name": "Idle worker reminder",
-  "description": "Warns a worker's parent manager once when the worker has sat idle after a finished turn, so accepted workers get archived.",
+  "description": "Warns a manager once when a worker sits idle after a finished turn, and warns a child's parent once when the child errors, closes unfinished, or dies.",
   "requirements": { "paseo": ">=0.15.0" }
 }
