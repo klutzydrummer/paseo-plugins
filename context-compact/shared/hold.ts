@@ -1,0 +1,150 @@
+// Prompt-hold files shared with the managed UserPromptSubmit hook (see the hook's header for the contract):
+//   <dir>/<id>.json   {epoch (s), nonce, state: "armed"|"failed", reason?, attempts?, maxAttempts?}
+//   <dir>/<id>.stash  JSONL {at, sender, text}, written by the hook (mode 0600)
+//   <dir>/<id>.retry  {epoch}, written by the hook when a failed marker has attempts left
+// Pure helpers over an injected fs. Plain code only; nothing here talks to an agent.
+
+import { randomBytes } from "node:crypto";
+import { isValidAgentId } from "./stow.ts";
+
+export const HOLD_MAX_ATTEMPTS = 3;
+/** The hook turns an armed marker older than this into "failed"; the plugin's poll does the same. */
+export const HOLD_STALE_MS = 10 * 60 * 1000;
+export const HOLD_MIN_RETRY_GAP_MS = 60 * 1000;
+
+export interface HoldFs {
+  mkdirSync(dir: string, o: { recursive: true; mode: number }): unknown;
+  writeFileSync(file: string, data: string, o: { mode: number }): unknown;
+  renameSync(a: string, b: string): unknown;
+  readFileSync(file: string, enc: "utf8"): string;
+  readdirSync(dir: string): string[];
+  unlinkSync(file: string): unknown;
+}
+
+export interface HoldMarker {
+  epoch: number;
+  nonce: string;
+  state: "armed" | "failed";
+  reason?: string;
+  attempts?: number;
+  maxAttempts?: number;
+}
+
+export interface HeldMessage {
+  at: number;
+  sender: string;
+  text: string;
+}
+
+export const newNonce = () => randomBytes(16).toString("hex");
+
+export function createHold(fs: HoldFs, dir: string, now: () => number, makeNonce: () => string = newNonce) {
+  const path = (id: string, ext: string) => `${dir}/${id}.${ext}`;
+  const unlink = (f: string) => {
+    try {
+      fs.unlinkSync(f);
+    } catch {
+      /* already gone */
+    }
+  };
+  const atomic = (file: string, data: unknown) => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  };
+  const read = (id: string): HoldMarker | null => {
+    if (!isValidAgentId(id)) return null;
+    try {
+      const m = JSON.parse(fs.readFileSync(path(id, "json"), "utf8"));
+      if (m && typeof m === "object" && (m.state === "armed" || m.state === "failed") && typeof m.nonce === "string") return m as HoldMarker;
+    } catch {
+      /* missing or unreadable */
+    }
+    return null;
+  };
+  return {
+    dir,
+    read,
+    /** Arm (or re-arm, resetting attempts) before the session launches. Throws when the file cannot be written. */
+    arm(id: string): HoldMarker {
+      if (!isValidAgentId(id)) throw new Error("invalid agent id");
+      const m: HoldMarker = { epoch: now() / 1000, nonce: makeNonce(), state: "armed", attempts: 0, maxAttempts: HOLD_MAX_ATTEMPTS };
+      atomic(path(id, "json"), m);
+      return m;
+    },
+    /** Back to armed for a retry: same nonce, fresh epoch, attempts kept. */
+    rearm(id: string): HoldMarker | null {
+      const m = read(id);
+      if (!m) return null;
+      const next: HoldMarker = { ...m, state: "armed", epoch: now() / 1000 };
+      delete next.reason;
+      atomic(path(id, "json"), next);
+      return next;
+    },
+    /** Failed with a plain reason, attempts + 1. The marker is never deleted on failure. No marker: nothing to do. */
+    fail(id: string, reason: string, countAttempt = true): HoldMarker | null {
+      const m = read(id);
+      if (!m) return null;
+      const next: HoldMarker = {
+        ...m,
+        state: "failed",
+        reason,
+        epoch: now() / 1000,
+        attempts: (m.attempts ?? 0) + (countAttempt ? 1 : 0),
+        maxAttempts: m.maxAttempts ?? HOLD_MAX_ATTEMPTS,
+      };
+      atomic(path(id, "json"), next);
+      return next;
+    },
+    readStash(id: string): HeldMessage[] {
+      let raw = "";
+      try {
+        raw = fs.readFileSync(path(id, "stash"), "utf8");
+      } catch {
+        return [];
+      }
+      const out: HeldMessage[] = [];
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const e = JSON.parse(line);
+          if (typeof e?.text === "string") out.push({ at: Number(e.at) || 0, sender: typeof e.sender === "string" ? e.sender : "user", text: e.text });
+        } catch {
+          /* a torn line */
+        }
+      }
+      return out;
+    },
+    hasRetry: (id: string) => {
+      try {
+        fs.readFileSync(path(id, "retry"), "utf8");
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    removeRetry: (id: string) => unlink(path(id, "retry")),
+    /** Success or archive: marker, stash and retry all go. */
+    clearAll(id: string) {
+      for (const ext of ["json", "stash", "retry"]) unlink(path(id, ext));
+    },
+    /** Agent ids that currently have a retry request file. */
+    retryRequests(): string[] {
+      try {
+        return fs.readdirSync(dir).filter((n) => n.endsWith(".retry")).map((n) => n.slice(0, -6)).filter(isValidAgentId);
+      } catch {
+        return [];
+      }
+    },
+    markerIds(): string[] {
+      try {
+        return fs.readdirSync(dir).filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)).filter(isValidAgentId);
+      } catch {
+        return [];
+      }
+    },
+  };
+}
+
+export type Hold = ReturnType<typeof createHold>;

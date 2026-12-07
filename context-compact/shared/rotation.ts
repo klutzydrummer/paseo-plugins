@@ -4,6 +4,7 @@
 
 import type { StowFs } from "./stow.ts";
 import { isValidAgentId } from "./stow.ts";
+import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, type HeldMessage, type Hold } from "./hold.ts";
 
 export const SEED_CAP_CHARS = 40_000;
 export const TOOL_RESULT_CAP = 500;
@@ -144,30 +145,83 @@ export interface SeedInput {
   /** Where the full delta goes when the seed would pass the cap (written by the caller; path embedded in the seed). */
   deltaFile: string;
   capChars?: number;
+  /** The hold marker's nonce: the seed's first line carries it so the prompt hook lets the seed through. */
+  nonce?: string;
+  /** Messages stashed by the prompt hook while the context was refreshed; always the END of the seed, never dropped. */
+  held?: HeldMessage[];
 }
 
 export interface SeedResult {
   text: string;
-  /** Set when the delta was too big: the caller must write `fullDelta` to `deltaFile`. */
+  /** Set when the delta (and, if they alone passed the cap, the held messages) must be written to `deltaFile`. */
   fullDelta?: string;
+  /** True when the held messages did not fit the seed and are in `fullDelta` (the seed says so). */
+  heldInFile?: boolean;
+}
+
+export function heldSection(held: HeldMessage[]): string {
+  if (held.length === 0) return "";
+  return `\n\nMessages received while the context was refreshed:\n${held.map((m) => `[from ${m.sender}] ${m.text}`).join("\n")}`;
+}
+
+/** Choose the session transcript to read for an agent. /clear can start a NEW session file whose first user row is the
+ *  /clear marker, while the agent record may still name the old session id. `files` = every session file in the
+ *  agent's project dir with its mtime and whether its first user row is a /clear marker; `claimed` = session ids that
+ *  belong to OTHER agents (never ours). The recorded file wins unless a newer unclaimed file that starts with a
+ *  /clear marker exists (the post-/clear session): then the newest such file wins. */
+export function pickSessionFile(
+  recordedId: string | null,
+  files: { id: string; mtimeMs: number; startsWithClear: boolean }[],
+  claimed: ReadonlySet<string> = new Set(),
+): string | null {
+  const own = recordedId ? files.find((f) => f.id === recordedId) : undefined;
+  const newer = files
+    .filter((f) => f.startsWithClear && f.id !== recordedId && !claimed.has(f.id) && (!own || f.mtimeMs > own.mtimeMs))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+  return newer?.id ?? own?.id ?? null;
+}
+
+/** True when the first user row (within the first few rows) of a session jsonl is a /clear marker. */
+export function startsWithClearMarker(head: string): boolean {
+  for (const line of head.split("\n").slice(0, 8)) {
+    if (!line) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row?.type === "user" && !row.isSidechain) return blockText(row.message?.content).includes(CLEAR_MARKER);
+    } catch {
+      /* cut line */
+    }
+  }
+  return false;
 }
 
 export function buildSeed(i: SeedInput): SeedResult {
   const limit = i.capChars ?? SEED_CAP_CHARS;
+  const held = i.held ?? [];
+  const heldText = heldSection(held);
   const head =
-    "[context-compact rotation-seed] Your account was switched after a usage limit and your context was cleared. " +
+    (i.nonce ? `[context-compact seed ${i.nonce}]\n` : "") +
+    "[context-compact rotation-seed] Your context was cleared after your session stopped with an error (for example a usage limit or an account switch). " +
     "Resume the work from the material below; do not redo finished steps.\n\n" +
     (i.handoff
       ? `Last stowed handoff (its file, if it names one, is the source of truth and wins on any conflict):\n${i.handoff}\n`
       : "No handoff on record: you never stowed one, so the transcript delta is the only record of your recent work.\n") +
     "\n";
   const scope = i.delta.markerFound ? "since your last /clear" : "(no /clear marker found: the whole readable transcript)";
-  const inline = `${head}Transcript delta ${scope} (${i.delta.rows} entries, tool results shortened):\n${i.delta.text}`;
+  const inline = `${head}Transcript delta ${scope} (${i.delta.rows} entries, tool results shortened):\n${i.delta.text}${heldText}`;
   if (inline.length <= limit) return { text: inline };
+  // Shrink the delta first: it moves to a file. The held messages stay at the end of the seed.
   const pointer =
     `${head}The transcript delta ${scope} is ${i.delta.text.length} chars, too large to inline. It is in ${i.deltaFile}. ` +
     `Read it in ${READ_PIECE}-char pieces (not in one go), fold any facts missing from your handoff.md into it, then continue.`;
-  return { text: pointer.slice(0, limit), fullDelta: i.delta.text };
+  if (pointer.length + heldText.length <= limit) return { text: pointer + heldText, fullDelta: i.delta.text };
+  if (held.length === 0) return { text: pointer.slice(0, limit), fullDelta: i.delta.text };
+  // The held messages alone are too big: they go into the file too, after the delta, and the seed says so.
+  const inFile =
+    `${head}The transcript delta ${scope} (${i.delta.text.length} chars) AND the ${held.length} message(s) received while your context was refreshed ` +
+    `are too large to inline. Both are in ${i.deltaFile}: the delta first, then the section "Messages received while the context was refreshed:". ` +
+    `Read it in ${READ_PIECE}-char pieces (not in one go) and answer those messages first, then continue.`;
+  return { text: inFile.slice(0, limit), fullDelta: `${i.delta.text}${heldText}`, heldInFile: true };
 }
 
 export interface RotationDeps {
@@ -202,6 +256,9 @@ export interface RotationOptions {
   error?: (msg: string) => void;
   /** Bound on waiting for a running agent to go idle before the /clear (default 120 s). */
   preClearIdleTimeoutMs?: number;
+  /** Prompt-hold dir (markers, stash, retry files shared with the managed hook). Unset = no hold. */
+  holdDir?: string;
+  makeNonce?: () => string;
 }
 
 export type RotationOutcome =
@@ -217,12 +274,19 @@ export type RotationOutcome =
   | "failed:not-idle";
 
 interface Pending {
+  /** The seed without held messages (kept for files written before the parts below existed). */
   text: string;
   at: number;
   phase: "clear" | "seed";
   /** When the /clear was last sent (ms). A seed is only sent once a marker newer than this is proven. */
   clearAt?: number;
+  /** Seed parts: the final seed is built AFTER the clear is confirmed, so the held messages are current. */
+  handoff?: string | null;
+  delta?: DeltaResult;
+  deltaFile?: string;
 }
+
+export type RetryOutcome = "started" | "rejected:no-marker" | "rejected:not-failed" | "rejected:in-flight" | "rejected:too-soon" | "rejected:attempts-used";
 
 export function createRotation(deps: RotationDeps, o: RotationOptions) {
   const now = o.now ?? Date.now;
@@ -242,6 +306,16 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     return false;
   };
   const lastSeedAt = new Map<string, number>();
+  const lastAttemptAt = new Map<string, number>();
+  const hold: Hold | null = o.holdDir ? createHold(o.fs, o.holdDir, now, o.makeNonce) : null;
+  /** Failed marker (attempts + 1, stash kept) with a plain reason; never deletes it. */
+  const holdFail = (agentId: string, reason: string) => {
+    try {
+      hold?.fail(agentId, reason);
+    } catch (e) {
+      logError(`${agentId.slice(0, 8)} could not mark the hold failed: ${(e as Error).message}`);
+    }
+  };
   const unlink = (f: string) => {
     try {
       o.fs.unlinkSync(f);
@@ -286,6 +360,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     const short = agentId.slice(0, 8);
     const fail = (outcome: "failed:clear-unconfirmed" | "failed:not-idle", why: string) => {
       unlink(`${pendingDir}/${agentId}.json`);
+      holdFail(agentId, why);
       logError(`${short} rotation seed NOT sent: ${why}; the agent is still on its old context (${outcome})`);
       return outcome;
     };
@@ -313,9 +388,92 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     }
     p.phase = "seed";
     writeJson(pendingDir, agentId, p);
-    await deps.sendText(agentId, p.text);
+    // Build the final seed only now (clear confirmed): nonce from the marker, held messages from the stash.
+    const marker = hold?.read(agentId) ?? null;
+    const held = hold ? hold.readStash(agentId) : [];
+    let text = p.text;
+    if (p.delta && p.deltaFile) {
+      const seed = buildSeed({ handoff: p.handoff ?? null, delta: p.delta, deltaFile: p.deltaFile, capChars: o.capChars, nonce: marker?.nonce, held });
+      text = seed.text;
+      if (seed.fullDelta !== undefined) writeDeltaFile(p.deltaFile, seed.fullDelta);
+    } else if (marker || held.length > 0) {
+      // A pending file from before the parts existed: wrap the stored seed as-is.
+      text = `${marker ? `[context-compact seed ${marker.nonce}]\n` : ""}${p.text}${heldSection(held)}`;
+    }
+    await deps.sendText(agentId, text);
     unlink(`${pendingDir}/${agentId}.json`);
+    hold?.clearAll(agentId);
     return "seeded";
+  }
+
+  function writeDeltaFile(file: string, data: string) {
+    o.fs.mkdirSync(deltaDir, { recursive: true, mode: 0o700 });
+    o.fs.writeFileSync(file, data, { mode: 0o600 });
+    purgeDeltas();
+  }
+
+  /** Landing wait, delta, pending file, deliver. `retry` skips the loop guard (a retry is the same attempt sequence). */
+  async function run(self: { lastHandoff(id: string): string | null }, agentId: string, info: { provider: string; enabled: boolean }, retry: boolean): Promise<RotationOutcome> {
+    if (!info.enabled) return "skip:disabled";
+    if (info.provider !== "claude") return "skip:non-claude";
+    if (!isValidAgentId(agentId)) return "failed";
+    if (isInflight(agentId)) return "skip:inflight";
+    const last = lastSeedAt.get(agentId);
+    if (!retry && last !== undefined && now() - last < LOOP_GUARD_MS) {
+      holdFail(agentId, "a context refresh already ran in the last 10 minutes");
+      return "skip:loop-guard";
+    }
+    inflightSince.set(agentId, now());
+    lastAttemptAt.set(agentId, now());
+    try {
+      // Landing = status leaves "error" and settles. "running" means a turn already started: never clear under it.
+      // A reload that has not landed is waited for again a bounded number of times (backoff doubles) before giving up.
+      let retriesLeft = o.landingRetries ?? 3;
+      let backoff = o.landingBackoffMs ?? 30_000;
+      let deadline = now() + (o.landingTimeoutMs ?? 120_000);
+      let status: string | undefined;
+      for (;;) {
+        status = await deps.getStatus(agentId);
+        if (status === "idle") break;
+        if (status === "running") {
+          holdFail(agentId, "the agent started a turn before the refresh could run");
+          return "skip:busy";
+        }
+        if (now() >= deadline) {
+          if (retriesLeft-- <= 0) {
+            holdFail(agentId, "the agent did not finish opening");
+            return "skip:not-landed";
+          }
+          log(`${agentId.slice(0, 8)} rotation seed: not landed, retrying in ${backoff} ms (${retriesLeft} left)`);
+          await sleep(backoff);
+          backoff *= 2;
+          deadline = now() + (o.landingTimeoutMs ?? 120_000);
+          continue;
+        }
+        await sleep(o.landingPollMs ?? 500);
+      }
+      lastSeedAt.set(agentId, now());
+      const handoff = self.lastHandoff(agentId);
+      const jsonl = await deps.readTranscript(agentId);
+      const delta = buildDelta(jsonl ?? "", { skipUserPrefix: handoff ?? undefined });
+      const deltaFile = `${deltaDir}/${agentId}.md`;
+      // Probe seed (no held messages yet) decides nothing but the stored fallback text and the delta file for the
+      // common case; the final seed is rebuilt after the clear is confirmed.
+      const probe = buildSeed({ handoff, delta, deltaFile, capChars: o.capChars });
+      if (probe.fullDelta !== undefined) writeDeltaFile(deltaFile, probe.fullDelta);
+      const p: Pending = { text: probe.text, at: now(), phase: "clear", handoff, delta, deltaFile };
+      writeJson(pendingDir, agentId, p); // before the /clear: a restart mid-sequence must not lose the seed
+      const outcome = await deliver(agentId, p);
+      if (outcome !== "seeded") return outcome;
+      log(`${agentId.slice(0, 8)} rotation seed sent`);
+      return "seeded";
+    } catch (e) {
+      holdFail(agentId, `the refresh hit an error: ${(e as Error).message}`);
+      log(`${agentId.slice(0, 8)} rotation seed failed: ${(e as Error).message}`);
+      return "failed";
+    } finally {
+      inflightSince.delete(agentId);
+    }
   }
 
   return {
@@ -372,58 +530,53 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       return done;
     },
     /** The reload landed (or is about to): run clear -> seed once the agent is idle. */
-    async onReloaded(agentId: string, info: { provider: string; enabled: boolean }): Promise<RotationOutcome> {
-      if (!info.enabled) return "skip:disabled";
-      if (info.provider !== "claude") return "skip:non-claude";
-      if (!isValidAgentId(agentId)) return "failed";
-      if (isInflight(agentId)) return "skip:inflight";
-      const last = lastSeedAt.get(agentId);
-      if (last !== undefined && now() - last < LOOP_GUARD_MS) return "skip:loop-guard";
-      inflightSince.set(agentId, now());
-      try {
-        // Landing = status leaves "error" and settles. "running" means a turn already started: never clear under it.
-        // A reload that has not landed is waited for again a bounded number of times (backoff doubles) before giving up.
-        let retriesLeft = o.landingRetries ?? 3;
-        let backoff = o.landingBackoffMs ?? 30_000;
-        let deadline = now() + (o.landingTimeoutMs ?? 120_000);
-        let status: string | undefined;
-        for (;;) {
-          status = await deps.getStatus(agentId);
-          if (status === "idle") break;
-          if (status === "running") return "skip:busy";
-          if (now() >= deadline) {
-            if (retriesLeft-- <= 0) return "skip:not-landed";
-            log(`${agentId.slice(0, 8)} rotation seed: not landed, retrying in ${backoff} ms (${retriesLeft} left)`);
-            await sleep(backoff);
-            backoff *= 2;
-            deadline = now() + (o.landingTimeoutMs ?? 120_000);
-            continue;
-          }
-          await sleep(o.landingPollMs ?? 500);
-        }
-        lastSeedAt.set(agentId, now());
-        const handoff = this.lastHandoff(agentId);
-        const jsonl = await deps.readTranscript(agentId);
-        const delta = buildDelta(jsonl ?? "", { skipUserPrefix: handoff ?? undefined });
-        const deltaFile = `${deltaDir}/${agentId}.md`;
-        const seed = buildSeed({ handoff, delta, deltaFile, capChars: o.capChars });
-        if (seed.fullDelta !== undefined) {
-          o.fs.mkdirSync(deltaDir, { recursive: true, mode: 0o700 });
-          o.fs.writeFileSync(deltaFile, seed.fullDelta, { mode: 0o600 });
-          purgeDeltas();
-        }
-        const p: Pending = { text: seed.text, at: now(), phase: "clear" };
-        writeJson(pendingDir, agentId, p); // before the /clear: a restart mid-sequence must not lose the seed
-        const outcome = await deliver(agentId, p);
-        if (outcome !== "seeded") return outcome;
-        log(`${agentId.slice(0, 8)} rotation seed sent (${seed.text.length} chars${seed.fullDelta !== undefined ? ", delta in file" : ""})`);
-        return "seeded";
-      } catch (e) {
-        log(`${agentId.slice(0, 8)} rotation seed failed: ${(e as Error).message}`);
-        return "failed";
-      } finally {
-        inflightSince.delete(agentId);
-      }
+    onReloaded(agentId: string, info: { provider: string; enabled: boolean }): Promise<RotationOutcome> {
+      return run(this, agentId, info, false);
     },
+    holdEnabled: () => hold !== null,
+    /** Arm the hold before the session launches (a reopen resets attempts). Throws if the marker cannot be written. */
+    arm(agentId: string) {
+      return hold ? hold.arm(agentId) : null;
+    },
+    /** Archive: the marker, stash and retry request go, and so does any pending seed. */
+    forget(agentId: string) {
+      hold?.clearAll(agentId);
+      unlink(`${pendingDir}/${agentId}.json`);
+    },
+    /**
+     * A retry request (<id>.retry) from the hook. Bounds: a failed marker, none in flight, >= 60 s since the last
+     * attempt, attempts < maxAttempts. The caller deletes the request file whatever the answer.
+     */
+    async retry(agentId: string, info: { provider: string; enabled: boolean }): Promise<RetryOutcome> {
+      if (!hold) return "rejected:no-marker";
+      const m = hold.read(agentId);
+      if (!m) return "rejected:no-marker";
+      if (m.state !== "failed") return "rejected:not-failed";
+      if (isInflight(agentId)) return "rejected:in-flight";
+      if ((m.attempts ?? 0) >= (m.maxAttempts ?? HOLD_MAX_ATTEMPTS)) return "rejected:attempts-used";
+      const lastAt = lastAttemptAt.get(agentId);
+      if (now() - Math.max(lastAt ?? 0, (m.epoch ?? 0) * 1000) < HOLD_MIN_RETRY_GAP_MS) return "rejected:too-soon";
+      hold.rearm(agentId);
+      // Detached: the caller must not wait for the whole sequence.
+      void run(this, agentId, info, true).then((out) => log(`${agentId.slice(0, 8)} rotation retry: ${out}`));
+      return "started";
+    },
+    /** Poll step: an armed marker older than 10 minutes with nothing in flight becomes failed. Never deleted or released. */
+    sweepStale(): string[] {
+      const out: string[] = [];
+      if (!hold) return out;
+      for (const id of hold.markerIds()) {
+        const m = hold.read(id);
+        if (!m || m.state !== "armed" || isInflight(id)) continue;
+        if (now() - m.epoch * 1000 > HOLD_STALE_MS) {
+          hold.fail(id, "refresh did not finish within 10 minutes", false);
+          out.push(id);
+        }
+      }
+      return out;
+    },
+    retryRequests: () => (hold ? hold.retryRequests() : []),
+    removeRetry: (agentId: string) => hold?.removeRetry(agentId),
+    holdMarker: (agentId: string) => (hold ? hold.read(agentId) : null),
   };
 }
