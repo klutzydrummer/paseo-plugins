@@ -116,7 +116,7 @@ test("mergeHeld: stash first, de-dup by stripped text, skips /clear, nonce rows 
     ],
     NONCE,
   );
-  assert.deepEqual(out, [{ at: 1, sender: "user", text: "A" }, { at: 6, sender: "bbbbbbbb-9999", text: "B" }]);
+  assert.deepEqual(out, [{ at: 1, sender: "user", text: "A", source: "stash" }, { at: 6, sender: "bbbbbbbb-9999", text: "B", source: "timeline" }]);
 });
 
 // ---- deliver(): timeline recovery

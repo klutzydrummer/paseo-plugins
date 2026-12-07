@@ -33,6 +33,8 @@ export interface HeldMessage {
   at: number;
   sender: string;
   text: string;
+  /** Where the seed builder got it: the hook's stash, or the Paseo timeline (never stashed). Set by mergeHeld. */
+  source?: "stash" | "timeline";
 }
 
 /**
@@ -73,7 +75,7 @@ export function isArmedMarker(json: unknown): boolean {
 }
 
 /** Paseo's envelope tag on a delivered prompt (the managed hook strips the same pattern before stashing). */
-export const PASEO_TAG_RE = /<paseo-message\b[^>]*?\/>|<paseo-message\b[^>]*>.*?<\/paseo-message>/gs;
+export const PASEO_TAG_RE = /<paseo-message\s(?=[^>]*\bkind=")[^>]*?\/>|<paseo-message\s(?=[^>]*\bkind=")[^>]*>.*?<\/paseo-message>/gs;
 
 /** The prompt body with every Paseo envelope tag removed, trimmed. A tag-only prompt becomes "". */
 export function stripPaseoTag(text: string): string {

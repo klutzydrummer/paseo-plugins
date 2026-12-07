@@ -342,11 +342,11 @@ test("stale-armed marker is never released by the plugin: it becomes failed, sta
   assert.equal(x.w.sent.length, 0);
 });
 
-test("limit-rotation path with the hold: loop-guard skip marks the hold failed instead of leaving it armed", async () => {
+test("limit-rotation path with the hold: loop-guard defers and the hold stays armed (delivery: w19.test.ts)", async () => {
   const x = world();
   x.rot.arm(ID);
   assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
   x.rot.arm(ID);
-  assert.equal(await x.rot.onReloaded(ID, claude), "skip:loop-guard");
-  assert.equal(x.marker().state, "failed");
+  assert.equal(await x.rot.onReloaded(ID, claude), "deferred:loop-guard");
+  assert.equal(x.marker().state, "armed");
 });

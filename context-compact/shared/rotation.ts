@@ -12,6 +12,8 @@ export const TOOL_RESULT_CAP = 500;
 export const TOOL_INPUT_CAP = 300;
 export const LOOP_GUARD_MS = 10 * 60 * 1000;
 /** A seed attempt that has not finished after this long is treated as dead, so "inflight" cannot wedge an agent. */
+/** While deferred by the loop guard the armed marker's epoch is refreshed this often (inside the 10 min stale limit). */
+export const DEFER_REARM_MS = 4 * 60 * 1000;
 export const INFLIGHT_MAX_MS = 20 * 60 * 1000;
 export const DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const HANDOFF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -36,7 +38,11 @@ export const PRE_CLEAR_SETTLE_MS = 1500;
 export const PRE_CLEAR_SETTLE_POLL_MS = 250;
 /** Bound on the Paseo timeline read for held-message recovery; on timeout the stash alone is used. */
 export const TIMELINE_READ_TIMEOUT_MS = 5000;
-export const ENVELOPE_NOTE = "A trailing <paseo-message .../> tag is Paseo's envelope for this message, not a separate message.";
+export const ENVELOPE_NOTE =
+  "A trailing <paseo-message .../> tag is Paseo's envelope for this message, not a separate message. " +
+  "If the text of a message received while the context was refreshed is repeated after that section, it is the same message: answer it once.";
+/** First line of every seed we send ("[context-compact seed <nonce>]"); delta rows that start with it are earlier seeds. */
+export const SEED_HEADER = "[context-compact seed ";
 
 /** Non-empty lines of a transcript (a cheap row count for the settle gate). */
 export const transcriptRowCount = (jsonl: string | null) => (jsonl ? jsonl.split("\n").filter((l) => l.trim() !== "").length : 0);
@@ -89,13 +95,13 @@ export function mergeHeld(stash: HeldMessage[], timeline: HeldMessage[], nonce: 
     const t = stripPaseoTag(m.text);
     if (!t || seen.has(t)) continue;
     seen.add(t);
-    out.push({ ...m, text: t });
+    out.push({ ...m, text: t, source: "stash" });
   }
   for (const m of timeline) {
     const t = stripPaseoTag(m.text);
     if (!t || t === "/clear" || t.includes(CLEAR_MARKER) || (nonce && m.text.includes(nonce)) || seen.has(t)) continue;
     seen.add(t);
-    out.push({ at: m.at, sender: paseoTagSender(m.text) ?? m.sender ?? "user", text: t });
+    out.push({ at: m.at, sender: paseoTagSender(m.text) ?? m.sender ?? "user", text: t, source: "timeline" });
   }
   return out;
 }
@@ -178,6 +184,7 @@ export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUs
   });
   const out: string[] = [];
   let skipped = false;
+  let sawSeed = false;
   const prefix = opts.skipUserPrefix?.trim();
   for (const row of rows.slice(start)) {
     if (row?.isSidechain || row?.isMeta) continue;
@@ -191,6 +198,13 @@ export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUs
         if (!t) continue; // a user row that was only Paseo's envelope tag
         if (role === "user") {
           if (t.includes(CLEAR_MARKER) || t.startsWith("<local-command-")) continue;
+          if (t.startsWith(SEED_HEADER)) {
+            // A previous seed must not nest in this delta: one marker line stands in for all of them.
+            if (!sawSeed) out.push("[previous context refresh]");
+            sawSeed = true;
+            skipped = true;
+            continue;
+          }
           if (!skipped && prefix && t.startsWith(prefix)) {
             skipped = true;
             continue;
@@ -346,6 +360,8 @@ export type RotationOutcome =
   | "skip:non-claude"
   | "skip:inflight"
   | "skip:loop-guard"
+  /** The loop guard blocked this attempt but a hold is armed: the clear+seed runs when the guard window ends. */
+  | "deferred:loop-guard"
   | "skip:busy"
   | "skip:not-landed"
   | "failed"
@@ -384,6 +400,8 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     inflightSince.delete(id);
     return false;
   };
+  /** Per-agent generation of the pending loop-guard deferral; a newer attempt, an archive or a wake-up clears it. */
+  const deferGen = new Map<string, number>();
   const lastSeedAt = new Map<string, number>();
   const lastAttemptAt = new Map<string, number>();
   const hold: Hold | null = o.holdDir ? createHold(o.fs, o.holdDir, now, o.makeNonce) : null;
@@ -485,6 +503,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     let fromTimeline: HeldMessage[] = [];
     if (marker && deps.readHeldFromTimeline) fromTimeline = await readTimeline(agentId, recoverySinceMs(deps.lastFailedTurnAt?.(agentId), marker.epoch * 1000));
     const held = hold ? mergeHeld(hold.readStash(agentId), fromTimeline, marker?.nonce) : [];
+    for (const m of held) log(`${short} held message from ${m.sender.slice(0, 8)} at ${m.at}: delivered from ${m.source ?? "?"} (${m.text.length} chars)`);
     let text = p.text;
     if (p.delta && p.deltaFile) {
       const seed = buildSeed({ handoff: p.handoff ?? null, delta: p.delta, deltaFile: p.deltaFile, capChars: o.capChars, nonce: marker?.nonce, held });
@@ -540,6 +559,37 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     purgeDeltas();
   }
 
+  /**
+   * Wait out the loop-guard window with the marker still armed, then run the normal sequence. The marker's epoch is
+   * refreshed every few minutes so neither the hook nor sweepStale() turns it into "failed" while we wait. A newer
+   * attempt, an archive (forget) or a vanished marker cancels the wait.
+   */
+  function defer(self: { lastHandoff(id: string): string | null }, agentId: string, info: { provider: string; enabled: boolean }, untilMs: number) {
+    const gen = (deferGen.get(agentId) ?? 0) + 1;
+    deferGen.set(agentId, gen);
+    log(`${agentId.slice(0, 8)} rotation seed: loop guard active, hold stays armed; the clear+seed runs in ${Math.max(0, untilMs - now())} ms`);
+    void (async () => {
+      try {
+        while (now() < untilMs) {
+          await sleep(Math.min(untilMs - now(), DEFER_REARM_MS));
+          if (deferGen.get(agentId) !== gen) return;
+          if (!hold?.read(agentId)) return;
+          if (now() < untilMs) hold.rearm(agentId);
+        }
+        if (deferGen.get(agentId) !== gen) return;
+        deferGen.delete(agentId);
+        const m = hold?.read(agentId);
+        if (!m || m.state === "failed") return; // gone, or the hook's retry path owns it
+        hold!.rearm(agentId);
+        const out = await run(self, agentId, info, true);
+        log(`${agentId.slice(0, 8)} deferred rotation seed: ${out}`);
+      } catch (e) {
+        holdFail(agentId, `the deferred refresh hit an error: ${(e as Error).message}`);
+        logError(`${agentId.slice(0, 8)} deferred rotation seed crashed: ${(e as Error).message}`);
+      }
+    })();
+  }
+
   /** Landing wait, delta, pending file, deliver. `retry` skips the loop guard (a retry is the same attempt sequence). */
   async function run(self: { lastHandoff(id: string): string | null }, agentId: string, info: { provider: string; enabled: boolean }, retry: boolean): Promise<RotationOutcome> {
     if (!info.enabled) return "skip:disabled";
@@ -548,9 +598,15 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     if (isInflight(agentId)) return "skip:inflight";
     const last = lastSeedAt.get(agentId);
     if (!retry && last !== undefined && now() - last < LOOP_GUARD_MS) {
-      holdFail(agentId, "a context refresh already ran in the last 10 minutes");
+      // Never lose the user's message: with a hold armed, keep it armed (the hook keeps stashing every prompt) and run
+      // the same clear -> seed once the guard window ends. Without a hold there is nothing to protect: plain skip.
+      if (hold?.read(agentId)) {
+        defer(self, agentId, info, last + LOOP_GUARD_MS);
+        return "deferred:loop-guard";
+      }
       return "skip:loop-guard";
     }
+    deferGen.delete(agentId);
     inflightSince.set(agentId, now());
     lastAttemptAt.set(agentId, now());
     try {
@@ -668,6 +724,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     },
     /** Archive: the marker, stash and retry request go, and so does any pending seed. */
     forget(agentId: string) {
+      deferGen.delete(agentId);
       hold?.clearAll(agentId);
       unlink(`${pendingDir}/${agentId}.json`);
     },
@@ -695,7 +752,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       if (!hold) return out;
       for (const id of hold.markerIds()) {
         const m = hold.read(id);
-        if (!m || m.state !== "armed" || isInflight(id)) continue;
+        if (!m || m.state !== "armed" || isInflight(id) || deferGen.has(id)) continue;
         if (now() - m.epoch * 1000 > HOLD_STALE_MS) {
           hold.fail(id, "refresh did not finish within 10 minutes", false);
           out.push(id);
