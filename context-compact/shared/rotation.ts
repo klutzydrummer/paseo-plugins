@@ -11,9 +11,9 @@ export const SEED_CAP_CHARS = 40_000;
 export const TOOL_RESULT_CAP = 500;
 export const TOOL_INPUT_CAP = 300;
 export const LOOP_GUARD_MS = 10 * 60 * 1000;
-/** A seed attempt that has not finished after this long is treated as dead, so "inflight" cannot wedge an agent. */
 /** While deferred by the loop guard the armed marker's epoch is refreshed this often (inside the 10 min stale limit). */
 export const DEFER_REARM_MS = 4 * 60 * 1000;
+/** A seed attempt that has not finished after this long is treated as dead, so "inflight" cannot wedge an agent. */
 export const INFLIGHT_MAX_MS = 20 * 60 * 1000;
 export const DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const HANDOFF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
