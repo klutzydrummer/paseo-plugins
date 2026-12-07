@@ -7,6 +7,9 @@ import path from "node:path";
 import fs from "node:fs";
 import contribute from "../index.server.ts";
 
+const REFUSAL =
+  "This agent's context is too large to resume directly, and its context refresh could not be prepared, " +
+  "so nothing was sent to it. Open it again to retry, or archive it.";
 const LIMIT_TEXT = "You've hit your 5-hour limit · resets 3pm";
 
 type Snapshot = { status: string | null; lastUsage: { contextWindowUsedTokens?: number } | null };
@@ -23,6 +26,8 @@ function harness(over: {
   timelineSpy?: { calls: number };
   evidenceTimeoutMs?: number;
   stateFile?: string;
+  holdDir?: string;
+  agentId?: string;
 } = {}) {
   const hooks = new Map<string, (payload: any, context: any) => Promise<any>>();
   let removed = false;
@@ -53,9 +58,10 @@ function harness(over: {
     },
   };
   const stateFile = over.stateFile ?? path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rg-test-")), "state.json");
-  const off = contribute(server as never, stateFile, over.evidenceTimeoutMs);
+  const holdDir = over.holdDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "rg-hold-"));
+  const off = contribute(server as never, stateFile, over.evidenceTimeoutMs, holdDir);
   const hook = hooks.get("agent.open.before")!;
-  const run = () => hook({ request: { agentId: "agent-abc123", reason: over.reason } }, { paseo });
+  const run = () => hook({ request: { agentId: over.agentId ?? "agent-abc123", reason: over.reason } }, { paseo });
   return { run, hook, off: () => off(), assertRemoved: () => assert.equal(removed, true) };
 }
 
@@ -67,11 +73,7 @@ test("registers agent.open.before and allows error + 10000 (under default thresh
 test("blocks error + 60000 (over default threshold) with the deny message in the thrown error", async () => {
   const h = harness({ status: "error", lastUsage: { contextWindowUsedTokens: 60_000 } });
   await assert.rejects(h.run(), (error: Error) => {
-    assert.ok(error.message.includes("agent-abc123"));
-    assert.ok(error.message.includes("~60k"));
-    assert.ok(error.message.includes("~30k"));
-    assert.ok(error.message.includes("Do not resume it"));
-    assert.ok(error.message.includes("<task>/workers/agent-abc123/handoff.md"));
+    assert.equal(error.message, REFUSAL);
     return true;
   });
 });
@@ -101,7 +103,7 @@ test("settings unreadable: default 30000 applied, still blocks error + 60000", a
     status: "error",
     lastUsage: { contextWindowUsedTokens: 60_000 },
   });
-  await assert.rejects(h.run(), /~30k/);
+  await assert.rejects(h.run(), /too large to resume directly/);
 });
 
 test("settings unreadable: default 30000 applied, error + 10000 still allowed", async () => {
@@ -121,7 +123,7 @@ test("non-ready settings state falls back to the default", async () => {
     status: "error",
     lastUsage: { contextWindowUsedTokens: 60_000 },
   });
-  await assert.rejects(h.run(), /~30k/);
+  await assert.rejects(h.run(), /too large to resume directly/);
 });
 
 test("custom threshold from settings applies (50000: 40000 allowed, 60000 blocked)", async () => {
@@ -137,7 +139,7 @@ test("custom threshold from settings applies (50000: 40000 allowed, 60000 blocke
     status: "error",
     lastUsage: { contextWindowUsedTokens: 60_000 },
   });
-  await assert.rejects(blocked.run(), /~50k/);
+  await assert.rejects(blocked.run(), /too large to resume directly/);
 });
 
 test("snapshot unreadable: fails open (allows the open)", async () => {
@@ -174,7 +176,7 @@ test("rotation: allow survives a failed reload: still-errored refresh shortly af
     c.advance(MIN);
     assert.equal(await h.run(), undefined); // retry 2
     c.advance(MIN);
-    await assert.rejects(h.run(), /may not be opened/); // cap reached: a stuck agent cannot loop
+    await assert.rejects(h.run(), /too large to resume directly/); // cap reached: a stuck agent cannot loop
   } finally {
     c.restore();
   }
@@ -186,7 +188,7 @@ test("rotation: allow is consumed once the open succeeded (error again after the
     const h = rotating();
     assert.equal(await h.run(), undefined);
     c.advance(11 * MIN); // the open landed and the agent ran; it hit the limit again later
-    await assert.rejects(h.run(), /may not be opened/);
+    await assert.rejects(h.run(), /too large to resume directly/);
     c.advance(30 * MIN); // 30-min per-agent limit for successful refreshes unchanged
     assert.equal(await h.run(), undefined);
   } finally {
@@ -201,7 +203,7 @@ test("rotation: a retry needs limit evidence, non-limit errors stay blocked", as
     assert.equal(await rotating({ stateFile }).run(), undefined);
     c.advance(MIN);
     const bad = rotating({ stateFile, timelineTexts: ["TypeError: boom"], lastError: "ECONNRESET" });
-    await assert.rejects(bad.run(), /may not be opened/);
+    await assert.rejects(bad.run(), /too large to resume directly/);
   } finally {
     c.restore();
   }
@@ -213,7 +215,7 @@ test("rotation: allowedAt persists in the state file across plugin restarts (aft
     const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "rg-test-")), "state.json");
     assert.equal(await rotating({ stateFile }).run(), undefined);
     c.advance(11 * MIN);
-    await assert.rejects(rotating({ stateFile }).run(), /may not be opened/);
+    await assert.rejects(rotating({ stateFile }).run(), /too large to resume directly/);
   } finally {
     c.restore();
   }
@@ -226,11 +228,11 @@ test("rotation: allowed again once the window has passed (0 minutes)", async () 
 });
 
 test("rotation: error + resume with limit notice denied", async () => {
-  await assert.rejects(rotating({ reason: "resume" }).run(), /may not be opened/);
+  await assert.rejects(rotating({ reason: "resume" }).run(), /too large to resume directly/);
 });
 
 test("rotation: error + refresh without limit evidence denied", async () => {
-  await assert.rejects(rotating({ timelineTexts: ["ordinary crash"] }).run(), /may not be opened/);
+  await assert.rejects(rotating({ timelineTexts: ["ordinary crash"] }).run(), /too large to resume directly/);
 });
 
 test("rotation: non-error status still allowed", async () => {
@@ -247,7 +249,7 @@ test("rotation: lastError limit notice allows without reading the timeline", asy
 test("rotation: slow timeline returns within budget and blocks", async () => {
   const h = rotating({ timelineDelayMs: 2_000, evidenceTimeoutMs: 50 });
   const started = Date.now();
-  await assert.rejects(h.run(), /may not be opened/);
+  await assert.rejects(h.run(), /too large to resume directly/);
   assert.ok(Date.now() - started < 1_000);
 });
 
@@ -256,5 +258,60 @@ test("rotation: fast timeline evidence still allows when lastError is absent", a
 });
 
 test("rotation: non-limit lastError falls through and still blocks", async () => {
-  await assert.rejects(rotating({ timelineTexts: [], lastError: "ordinary crash" }).run(), /may not be opened/);
+  await assert.rejects(rotating({ timelineTexts: [], lastError: "ordinary crash" }).run(), /too large to resume directly/);
+});
+
+// Clear-first hold: an armed context-compact marker for this agent allows the open. Markers live in a temp dir.
+
+function holdDirWith(content?: string, id = "agent-abc123"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rg-hold-"));
+  if (content !== undefined) fs.writeFileSync(path.join(dir, `${id}.json`), content);
+  return dir;
+}
+const ARMED = JSON.stringify({ state: "armed", nonce: "abc123" });
+const errored = (reason: string | undefined, holdDir: string, extra: Parameters<typeof harness>[0] = {}) =>
+  harness({ status: "error", lastUsage: { contextWindowUsedTokens: 60_000 }, reason, holdDir, ...extra });
+
+test("hold: errored >30k refresh with an armed marker is allowed", async () => {
+  assert.equal(await errored("refresh", holdDirWith(ARMED)).run(), undefined);
+});
+
+test("hold: errored >30k resume with an armed marker is allowed", async () => {
+  assert.equal(await errored("resume", holdDirWith(ARMED)).run(), undefined);
+});
+
+test("hold: no marker -> the plain refusal", async () => {
+  for (const reason of ["refresh", "resume"]) {
+    await assert.rejects(errored(reason, holdDirWith()).run(), (e: Error) => e.message === REFUSAL);
+  }
+});
+
+test("hold: a failed-state marker is refused", async () => {
+  const failed = JSON.stringify({ state: "failed", nonce: "abc123" });
+  await assert.rejects(errored("refresh", holdDirWith(failed)).run(), (e: Error) => e.message === REFUSAL);
+});
+
+test("hold: a corrupt, empty-nonce or oversized marker is refused", async () => {
+  for (const bad of ["{not json", JSON.stringify({ state: "armed", nonce: "" }), `{"state":"armed","nonce":"${"x".repeat(5000)}"}`]) {
+    await assert.rejects(errored("refresh", holdDirWith(bad)).run(), (e: Error) => e.message === REFUSAL);
+  }
+});
+
+test("hold: another agent's armed marker does not allow this agent", async () => {
+  await assert.rejects(errored("refresh", holdDirWith(ARMED, "other-agent")).run(), (e: Error) => e.message === REFUSAL);
+});
+
+test("hold: below the threshold is unchanged (allowed, marker irrelevant)", async () => {
+  const h = harness({ status: "error", lastUsage: { contextWindowUsedTokens: 10_000 }, reason: "refresh", holdDir: holdDirWith() });
+  assert.equal(await h.run(), undefined);
+});
+
+test("hold: limit evidence still allows a refresh when there is no marker", async () => {
+  assert.equal(await rotating({ holdDir: holdDirWith() }).run(), undefined);
+});
+
+test("hold: create and import stay refused even with an armed marker", async () => {
+  for (const reason of ["create", "import"]) {
+    await assert.rejects(errored(reason, holdDirWith(ARMED)).run(), (e: Error) => e.message === REFUSAL);
+  }
 });

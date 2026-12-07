@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   buildDenyMessage,
   hasLimitEvidence,
+  isArmedMarker,
   logLine,
   approxK,
   resolveRotationMinutes,
@@ -29,9 +30,13 @@ import { DEFAULT_ROTATION_EXEMPT_MINUTES, DEFAULT_THRESHOLD_TOKENS, resumeGuardS
 // "error" with limit evidence within RETRY_WINDOW_MS of an allow is re-allowed (max RETRY_MAX times, retry count in
 // memory only); after that window the one-shot is spent and the 30-min limit applies.
 //
+// Clear-first hold: context-compact's agent.open.before runs first and, for an errored "refresh" (any size) or
+// "resume" above its threshold, arms a hold marker for the agent (or throws, refusing the open). An armed marker
+// for this agent is allowed through here, before the limit-evidence logic (which stays as a fallback).
+//
 // Known limit: a throw from agent.open.before surfaces to the client as the generic
-// "Plugin resume-guard agent.open.before failed: <message>" failure text, not a custom deny message. The whole
-// reason lives in the thrown error text for that reason.
+// "Plugin resume-guard agent.open.before failed: <message>" failure text. The refusal is therefore one plain
+// sentence; resume-guard adds no code= / agent_refresh_failed marker (that wrapping is the daemon's/ZeroSub's).
 const STATE_FILE = path.join(
   process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
   "paseo-plugins",
@@ -43,6 +48,37 @@ const STATE_FILE = path.join(
 const RETRY_WINDOW_MS = 10 * 60_000;
 const RETRY_MAX = 2;
 const EVIDENCE_TIMELINE_ITEMS = 20;
+// context-compact's prompt-hold markers: <state>/paseo-plugins/context-compact/hold/<agentId>.json.
+const HOLD_MARKER_MAX_BYTES = 4096;
+function defaultHoldDir(): string {
+  return path.join(
+    process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
+    "paseo-plugins",
+    "context-compact",
+    "hold",
+  );
+}
+
+/**
+ * True when context-compact has armed this agent's clear-first hold. Bounded synchronous read; a missing,
+ * oversized, unreadable or invalid file, or an unsafe agent id, is "not armed".
+ */
+function holdArmed(holdDir: string, agentId: string): boolean {
+  if (!/^[A-Za-z0-9._-]+$/.test(agentId) || agentId.startsWith(".")) return false;
+  try {
+    const fd = fs.openSync(path.join(holdDir, `${agentId}.json`), "r");
+    try {
+      const buf = Buffer.alloc(HOLD_MARKER_MAX_BYTES + 1);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (n > HOLD_MARKER_MAX_BYTES) return false;
+      return isArmedMarker(JSON.parse(buf.toString("utf8", 0, n)));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
 // The hook RPC times out at 30 s, so the timeline read is capped well below that.
 const EVIDENCE_TIMELINE_TIMEOUT_MS = 5_000;
 
@@ -119,6 +155,7 @@ export default function contribute(
   server: PluginServerContext,
   stateFile: string = STATE_FILE,
   evidenceTimeoutMs: number = EVIDENCE_TIMELINE_TIMEOUT_MS,
+  holdDir: string = defaultHoldDir(),
 ) {
   const allowedAt = loadAllowedAt(stateFile);
   const retries = new Map<string, number>(); // re-allows used since the last fresh allow (memory only: a restart resets)
@@ -171,6 +208,10 @@ export default function contribute(
       return undefined;
     }
     const tokens = snapshot.lastUsage?.contextWindowUsedTokens ?? 0;
+    if ((request.reason === "refresh" || request.reason === "resume") && holdArmed(holdDir, request.agentId)) {
+      console.log(`[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: allow: clear-first hold armed`);
+      return undefined;
+    }
     if (request.reason === "refresh") {
       const now = Date.now();
       const allowed = shouldAllowRotation({
@@ -202,7 +243,7 @@ export default function contribute(
       }
     }
     console.log(logLine(request.agentId, tokens, threshold));
-    throw new Error(buildDenyMessage(request.agentId, tokens, threshold));
+    throw new Error(buildDenyMessage());
   });
 
   return () => off();

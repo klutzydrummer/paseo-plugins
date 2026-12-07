@@ -7,6 +7,7 @@ import {
   shouldAllowRotation,
   approxK,
   buildDenyMessage,
+  isArmedMarker,
   resolveThreshold,
   shouldBlockResume,
   type ResumeSnapshot,
@@ -78,14 +79,21 @@ test("settings ready with a value: value applied; ready without it: default appl
 
 // Message contents: names the agent id and ~Nk tokens, says do not resume, points at the handoff path.
 
-test("deny message names agent id, ~Nk tokens, do-not-resume and handoff path", () => {
-  const msg = buildDenyMessage("agent-abc123", 60_000, 30_000);
-  assert.ok(msg.includes("agent-abc123"));
-  assert.ok(msg.includes("~60k"));
-  assert.ok(msg.includes("~30k"));
-  assert.ok(msg.includes("Do not resume it"));
-  assert.ok(msg.includes("<task>/workers/agent-abc123/handoff.md"));
-  assert.ok(msg.includes("spawn a fresh agent"));
+test("deny message is one plain sentence pair (snapshot)", () => {
+  assert.equal(
+    buildDenyMessage(),
+    "This agent's context is too large to resume directly, and its context refresh could not be prepared, " +
+      "so nothing was sent to it. Open it again to retry, or archive it.",
+  );
+});
+
+test("isArmedMarker: armed + non-empty nonce only", () => {
+  assert.equal(isArmedMarker({ state: "armed", nonce: "abc" }), true);
+  assert.equal(isArmedMarker({ state: "failed", nonce: "abc" }), false);
+  assert.equal(isArmedMarker({ state: "armed", nonce: "" }), false);
+  assert.equal(isArmedMarker({ state: "armed" }), false);
+  assert.equal(isArmedMarker(null), false);
+  assert.equal(isArmedMarker("armed"), false);
 });
 
 test("approxK rounds like ~Nk", () => {

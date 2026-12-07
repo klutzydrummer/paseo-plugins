@@ -21,14 +21,24 @@ export function shouldBlockResume(snapshot: ResumeSnapshot, thresholdTokens: num
 /** `60000` -> `~60k`. */
 export const approxK = (tokens: number): string => `~${Math.round(tokens / 1000)}k`;
 
-/** The reason thrown when the guard blocks an open. `<task>` is a placeholder for the sender's task directory. */
-export function buildDenyMessage(agentId: string, tokens: number, thresholdTokens: number): string {
+/**
+ * The text a refused open shows: one plain sentence, no agent id or paths. The agent's context is too large to
+ * resume directly and context-compact's clear-first refresh was not armed, so nothing was sent to the agent.
+ */
+export function buildDenyMessage(): string {
   return (
-    `resume-guard: agent ${agentId} may not be opened (status "error" with ${approxK(tokens)} context tokens, ` +
-    `above the ${approxK(thresholdTokens)} threshold). Do not resume it — write/refresh ` +
-    `<task>/workers/${agentId}/handoff.md (replace <task> with the task directory it was launched from) ` +
-    `and spawn a fresh agent pointed at it.`
+    "This agent's context is too large to resume directly, and its context refresh could not be prepared, " +
+    "so nothing was sent to it. Open it again to retry, or archive it."
   );
+}
+
+/**
+ * Cross-plugin contract (copied from context-compact/shared/hold.ts `isArmedMarker`; plugins do not share code):
+ * the hold marker is armed when its JSON has state "armed" and a non-empty string nonce.
+ */
+export function isArmedMarker(json: unknown): boolean {
+  const m = json as { state?: unknown; nonce?: unknown } | null;
+  return !!m && typeof m === "object" && m.state === "armed" && typeof m.nonce === "string" && m.nonce.length > 0;
 }
 
 export function logLine(agentId: string, tokens: number, thresholdTokens: number): string {
