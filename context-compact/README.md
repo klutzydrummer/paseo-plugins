@@ -60,3 +60,21 @@ with a statement that no handoff exists.
   exemption for the reload.
 - Claude agents only; at most one seed per agent per 10 minutes; the pending seed is persisted before the `/clear`, so a
   daemon restart re-delivers it. Setting `rotationSeed` (default on) turns the feature off.
+
+### Open hold (clear-first open of an errored agent)
+
+Opening (`refresh` or `resume`) an agent whose status is `error` and whose context is above `clearFirstThresholdTokens`
+(default 30,000, keep it equal to resume-guard's threshold) clears and seeds it before it can take a turn; a `refresh` of an
+errored agent does so at any size.
+
+- **Marker:** before `agent.open.before` returns, the plugin writes `$XDG_STATE_HOME/paseo-plugins/context-compact/hold/<agentId>.json`
+  (`{epoch, nonce, state: "armed", attempts, maxAttempts}`, 0600, atomic). If it cannot be written, the open is refused with
+  a plain message and nothing is sent to the agent. `clear-first.json` beside the hold dir is refreshed every 5 s so resume-guard can tell the plugin is alive.
+- **Hook dependency:** the managed UserPromptSubmit hook (outside this repo) reads the marker, stashes every prompt that does
+  not carry the nonce into `<agentId>.stash` and blocks it. Without that hook the marker holds nothing. The seed's first line is
+  `[context-compact seed <nonce>]`, which the hook lets through; stashed messages are appended at its end.
+- **Success:** after a confirmed `/clear` (read from the newest session transcript) and the seed send, the marker, stash and retry
+  request are deleted. Archiving the agent deletes them too.
+- **Failure:** no seed is sent. The marker becomes `failed` with a plain reason and `attempts` + 1, the stash is kept, and the
+  agent stays held. A held prompt makes the hook write `<agentId>.retry`; the plugin retries (at most one in flight, 60 s apart,
+  3 attempts). After that, reopen the agent (resets the count) or archive it. An armed marker older than 10 minutes becomes failed; it is never released by age.

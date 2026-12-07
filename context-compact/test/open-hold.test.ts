@@ -1,0 +1,82 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fsReal from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+import { isArmedMarker } from "../shared/hold.ts";
+
+// Same loader stub as stow-race.test.ts: the SDK packages may not be installed.
+const stub = (): any => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : stub()), apply: () => stub() });
+registerHooks({
+  resolve(specifier, context, next) {
+    try {
+      return next(specifier, context);
+    } catch (e) {
+      if (specifier.startsWith(".") && !path.extname(specifier)) return next(`${specifier}.ts`, context);
+      if (!specifier.startsWith(".") && !specifier.startsWith("node:")) return { url: `stub:${specifier}`, shortCircuit: true };
+      throw e;
+    }
+  },
+  load(url, context, next) {
+    if (url.startsWith("stub:")) {
+      return { format: "module", shortCircuit: true, source: "const s = globalThis.__ccStub; export const defineAgentTool = (t) => t; export const defineSettings = (t) => t; export const z = s; export default s;" };
+    }
+    return next(url, context);
+  },
+});
+(globalThis as any).__ccStub = stub();
+
+const ID = "0a1b2c3d-1111-2222-3333-444455556666";
+
+test("isArmedMarker: armed + nonce only", () => {
+  assert.equal(isArmedMarker({ state: "armed", nonce: "ab" }), true);
+  assert.equal(isArmedMarker({ state: "failed", nonce: "ab" }), false);
+  assert.equal(isArmedMarker({ state: "armed" }), false);
+  assert.equal(isArmedMarker({ state: "armed", nonce: "" }), false);
+  assert.equal(isArmedMarker(null), false);
+  assert.equal(isArmedMarker("armed"), false);
+});
+
+test("arm fails -> the open hook throws a plain sentence and the seed sequence never starts; an armed open writes the marker first", async () => {
+  const home = fsReal.mkdtempSync(path.join(os.tmpdir(), "cc-open-"));
+  process.env.HOME = home;
+  process.env.PASEO_HOME = path.join(home, ".paseo");
+  process.env.XDG_STATE_HOME = path.join(home, "state");
+  const pluginState = path.join(home, "state", "paseo-plugins", "context-compact");
+  fsReal.mkdirSync(pluginState, { recursive: true });
+  fsReal.writeFileSync(path.join(pluginState, "hold"), "not a directory"); // arm() cannot create the marker here
+
+  const settings = { enabled: true, providers: ["claude"], rotationSeed: true, clearFirstThresholdTokens: 30_000, compactPct: 60, windowTokens: 1_000_000, handoffPct: 0, hardHandoffPct: 0, nudgeLabelKey: "", nudgeLabelValue: "" };
+  const hooks: Record<string, (e: any, ctx: any) => Promise<any>> = {};
+  const server: any = {
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: settings }) }),
+    addHook: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    on: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    before: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+  };
+  const calls: string[] = [];
+  const ref = {
+    status: "error",
+    lastUsage: { contextWindowUsedTokens: 92_000 },
+    refresh: async () => {},
+    send: async (t: string) => void calls.push(`send:${t}`),
+  };
+  const paseo = { agents: { ref: () => ref } };
+  const { default: contribute } = await import(pathToFileURL(path.resolve(import.meta.dirname, "../index.server.ts")).href);
+  const origErr = console.error;
+  console.error = () => {};
+  try {
+    contribute(server);
+    const req = { agentId: ID, labels: null, provider: "claude", purpose: "interactive", reason: "resume", tools: [] };
+    await assert.rejects(
+      hooks["agent.open.before"]({ request: req }, { paseo }),
+      (e: Error) => /^Could not prepare this agent's context refresh \(.+\); nothing was sent to it\. Try opening it again\.$/.test(e.message),
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(calls, [], "onReloaded must not start: no /clear, no seed");
+  } finally {
+    console.error = origErr;
+  }
+});

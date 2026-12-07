@@ -37,3 +37,7 @@ With the defaults, Claude Code compacts at 60% of 1M tokens (about 600k; Claude 
 ## Data and permissions
 
 It reads Paseo's agent records and Claude Code transcripts on the daemon host, sets two environment variables on Claude sessions, and sends the nudge prompt, `/clear` and stowed handoff notes to agents. It makes no network requests.
+
+## Open hold
+
+When you open an errored agent whose context is large, the plugin writes a hold marker, clears the agent in place and sends it a seed (its last handoff, a capped transcript delta and any messages that arrived meanwhile). A managed prompt hook outside this plugin stashes incoming prompts while the marker exists; without it nothing is held. If the clear cannot be confirmed, no seed is sent, the agent stays held, and the plugin retries up to three times; reopen the agent to try again or archive it. If the marker cannot be written the open is refused. Details: README, "Open hold".

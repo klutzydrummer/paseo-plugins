@@ -56,6 +56,18 @@ export function shouldClearFirst(i: {
   return i.reason === "resume" && typeof i.contextTokens === "number" && i.contextTokens > i.thresholdTokens;
 }
 
+/**
+ * Cross-plugin contract (resume-guard copies this check; plugins do not share code): for an agent that needs a
+ * clear-first open, the marker file `<state>/paseo-plugins/context-compact/hold/<agentId>.json` exists with
+ * state "armed" BEFORE context-compact's agent.open.before returns. If the marker cannot be written, that hook throws
+ * and the open is refused, so "armed marker present" is a sound proof that a clear-first refresh is under way.
+ * `json` is the parsed file content.
+ */
+export function isArmedMarker(json: unknown): boolean {
+  const m = json as { state?: unknown; nonce?: unknown } | null;
+  return !!m && typeof m === "object" && m.state === "armed" && typeof m.nonce === "string" && m.nonce.length > 0;
+}
+
 export const newNonce = () => randomBytes(16).toString("hex");
 
 export function createHold(fs: HoldFs, dir: string, now: () => number, makeNonce: () => string = newNonce) {

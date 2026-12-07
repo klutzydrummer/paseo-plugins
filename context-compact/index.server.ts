@@ -346,6 +346,7 @@ export default function contribute(server: PluginServerContext) {
     // Landing detection (no agent.open.after exists): a "refresh" open of an agent whose status is "error" is the
     // ZeroSub failover reload (the same discriminator resume-guard uses). The sequence runs detached and polls until the
     // agent is idle again, so this hook returns at once and never awaits a write to the opening agent.
+    let armError: string | null = null;
     if (s?.rotationSeed && (request.reason === "refresh" || request.reason === "resume") && request.purpose === "interactive") {
       try {
         const ref = paseo.agents.ref(request.agentId);
@@ -363,18 +364,26 @@ export default function contribute(server: PluginServerContext) {
         ) {
           // Arm the prompt hold BEFORE returning (the session launches after this hook): any prompt that reaches the
           // agent from now on is stashed by the managed hook until the clear is confirmed and the seed is sent.
+          // Fail closed: if the marker cannot be written, nothing starts and the open is refused (resume-guard also
+          // refuses an errored large agent without an armed marker).
           try {
             rotation.arm(request.agentId);
           } catch (error) {
-            console.error(`[context-compact] ${request.agentId.slice(0, 8)} could not arm the prompt hold:`, (error as Error)?.message ?? error);
+            armError = (error as Error)?.message ?? String(error);
           }
-          rotation
-            .onReloaded(request.agentId, { provider: request.provider, enabled: true })
-            .then((o) => console.log(`[context-compact] ${request.agentId.slice(0, 8)} rotation seed: ${o}`))
-            .catch((e) => console.error("[context-compact] rotation seed crashed:", (e as Error)?.message ?? e));
+          if (armError === null) {
+            rotation
+              .onReloaded(request.agentId, { provider: request.provider, enabled: true })
+              .then((o) => console.log(`[context-compact] ${request.agentId.slice(0, 8)} rotation seed: ${o}`))
+              .catch((e) => console.error("[context-compact] rotation seed crashed:", (e as Error)?.message ?? e));
+          }
         }
       } catch (error) {
         console.error("[context-compact] rotation status read failed:", (error as Error)?.message ?? error);
+      }
+      if (armError !== null) {
+        console.error(`[context-compact] ${request.agentId.slice(0, 8)} could not arm the prompt hold: ${armError}`);
+        throw new Error(`Could not prepare this agent's context refresh (${armError}); nothing was sent to it. Try opening it again.`);
       }
     }
     if (!s || !s.enabled || !s.providers.includes(request.provider)) return undefined;
