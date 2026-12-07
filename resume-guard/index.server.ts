@@ -192,8 +192,16 @@ export default function contribute(
       await ref.refresh();
       snapshot = { status: ref.status, lastUsage: ref.lastUsage };
     } catch (error) {
-      // Unreadable snapshot: the guard cannot confirm status "error", so it must not block (fail-open).
-      // Blocking here would stall every agent open on a transient SDK failure.
+      // Unreadable snapshot. A refresh/resume could be a full context, so it needs THIS agent's armed hold (fail
+      // closed); other reasons keep the old fail-open (blocking would stall every open on a transient SDK failure).
+      if (request.reason === "refresh" || request.reason === "resume") {
+        if (holdArmed(holdDir, request.agentId)) {
+          console.log(`[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: allow: snapshot unreadable, clear-first hold armed`);
+          return undefined;
+        }
+        console.error(`[resume-guard] ${request.agentId.slice(0, 8)} snapshot unreadable, no armed hold: refusing:`, (error as Error)?.message ?? error);
+        throw new Error(buildDenyMessage());
+      }
       console.error(
         `[resume-guard] ${request.agentId.slice(0, 8)} snapshot unreadable, allowing open:`,
         (error as Error)?.message ?? error,

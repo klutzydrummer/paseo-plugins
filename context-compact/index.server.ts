@@ -360,16 +360,25 @@ export default function contribute(server: PluginServerContext) {
     let armError: string | null = null;
     if (s?.rotationSeed && (request.reason === "refresh" || request.reason === "resume") && request.purpose === "interactive") {
       try {
-        const ref = paseo.agents.ref(request.agentId);
-        await ref.refresh();
+        // A snapshot read that throws counts as unreadable status and usage: shouldClearFirst then fails closed.
+        let status: string | undefined;
+        let contextTokens: number | undefined;
+        try {
+          const ref = paseo.agents.ref(request.agentId);
+          await ref.refresh();
+          status = ref.status;
+          contextTokens = ref.lastUsage?.contextWindowUsedTokens;
+        } catch (error) {
+          console.error(`[context-compact] ${request.agentId.slice(0, 8)} snapshot read failed, treating usage as unreadable:`, (error as Error)?.message ?? error);
+        }
         if (
           shouldClearFirst({
             rotationSeed: s.rotationSeed,
             provider: request.provider,
             purpose: request.purpose,
             reason: request.reason,
-            status: ref.status,
-            contextTokens: ref.lastUsage?.contextWindowUsedTokens,
+            status,
+            contextTokens,
             thresholdTokens: s.clearFirstThresholdTokens,
           })
         ) {

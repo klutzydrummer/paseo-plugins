@@ -142,9 +142,16 @@ test("custom threshold from settings applies (50000: 40000 allowed, 60000 blocke
   await assert.rejects(blocked.run(), /too large to resume directly/);
 });
 
-test("snapshot unreadable: fails open (allows the open)", async () => {
-  const h = harness({ refreshError: true });
-  assert.equal(await h.run(), undefined);
+test("snapshot unreadable: non-refresh/resume reasons still fail open", async () => {
+  for (const reason of [undefined, "create", "import"]) assert.equal(await harness({ refreshError: true, reason }).run(), undefined);
+});
+
+test("snapshot unreadable on refresh/resume: refused without an armed marker, allowed with one", async () => {
+  for (const reason of ["refresh", "resume"]) {
+    await assert.rejects(harness({ refreshError: true, reason, holdDir: holdDirWith() }).run(), (e: Error) => e.message === REFUSAL);
+    await assert.rejects(harness({ refreshError: true, reason, holdDir: holdDirWith(ARMED, "other-agent") }).run(), (e: Error) => e.message === REFUSAL);
+    assert.equal(await harness({ refreshError: true, reason, holdDir: holdDirWith(ARMED) }).run(), undefined);
+  }
 });
 
 test("cleanup removes the hook", () => {

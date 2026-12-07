@@ -121,3 +121,39 @@ test("turn_ended logs and records every turn; an instant completed turn keeps th
     console.log = origLog;
   }
 });
+
+test("snapshot read throws on refresh/resume: the hold arms and the clear sequence starts (fail closed)", async () => {
+  const pluginState = path.join(process.env.XDG_STATE_HOME!, "paseo-plugins", "context-compact");
+  fsReal.rmSync(path.join(pluginState, "hold"), { recursive: true, force: true }); // an earlier test blocked it with a file
+  const settings = { enabled: true, providers: ["claude"], rotationSeed: true, clearFirstThresholdTokens: 30_000, compactPct: 60, windowTokens: 1_000_000, handoffPct: 0, hardHandoffPct: 0, nudgeLabelKey: "", nudgeLabelValue: "" };
+  const hooks: Record<string, (e: any, ctx: any) => Promise<any>> = {};
+  const server: any = {
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: settings }) }),
+    addHook: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    on: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    before: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+  };
+  const ref = { status: "idle", lastUsage: null, refresh: async () => { throw new Error("SDK unreachable"); }, send: async () => {} };
+  const paseo = { agents: { ref: () => ref } };
+  const { default: contribute } = await import(pathToFileURL(path.resolve(import.meta.dirname, "../index.server.ts")).href);
+  const origErr = console.error, origLog = console.log;
+  console.error = () => {};
+  console.log = () => {};
+  try {
+    contribute(server);
+    for (const reason of ["refresh", "resume"]) {
+      const id = reason === "refresh" ? ID : "0a1b2c3d-1111-2222-3333-777788889999";
+      const req = { agentId: id, labels: null, provider: "claude", purpose: "interactive", reason, tools: [] };
+      await hooks["agent.open.before"]({ request: req }, { paseo });
+      const marker = JSON.parse(fsReal.readFileSync(path.join(pluginState, "hold", `${id}.json`), "utf8"));
+      assert.equal(marker.state === "armed" || marker.state === "failed", true, `${reason}: marker written`);
+    }
+    // a non-refresh reason does not arm
+    const other = "0a1b2c3d-1111-2222-3333-aaaabbbbcccc";
+    await hooks["agent.open.before"]({ request: { agentId: other, labels: null, provider: "claude", purpose: "interactive", reason: "create", tools: [] } }, { paseo });
+    assert.equal(fsReal.existsSync(path.join(pluginState, "hold", `${other}.json`)), false);
+  } finally {
+    console.error = origErr;
+    console.log = origLog;
+  }
+});
