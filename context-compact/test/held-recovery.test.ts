@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildDelta, buildSeed, createRotation, ENVELOPE_NOTE, makeConfirmClear, mergeHeld, timelineUserMessages, type RotationFs } from "../shared/rotation.ts";
-import { paseoTagSender, stripPaseoTag, type HeldMessage } from "../shared/hold.ts";
+import { buildDelta, buildSeed, createRotation, ENVELOPE_NOTE, makeConfirmClear, mergeHeld, timelineUnansweredUserMessages, timelineUserMessages, type RotationFs } from "../shared/rotation.ts";
+import { isArmedMarker, paseoTagSender, shouldClearFirst, stripPaseoTag, type HeldMessage } from "../shared/hold.ts";
+import { createTurnStore, recoverySinceMs } from "../shared/turnrecord.ts";
+import { requiresClearFirst } from "../../resume-guard/shared/decision.ts";
 
 const ID = "aaaaaaaa-1111-2222-3333-444444444444";
 const H = "/s/hold";
@@ -31,6 +33,7 @@ function world(opts: {
   timeline?: (id: string, sinceMs: number) => Promise<HeldMessage[]>;
   onSend?: (text: string, w: { sent: string[] }) => void;
   timelineTimeoutMs?: number;
+  failedAt?: number;
 } = {}) {
   const fs = memFs();
   const log: string[] = [];
@@ -45,6 +48,7 @@ function world(opts: {
     getStatus: status,
     readTranscript: async () => w.transcript,
     readHeldFromTimeline: opts.timeline && (async (id, since) => (w.timelineSince.push(since), opts.timeline!(id, since))),
+    lastFailedTurnAt: opts.failedAt === undefined ? undefined : () => opts.failedAt,
     sleep,
   }, { dir: "/s", holdDir: H, fs, now: () => fs.t.now, makeNonce: () => NONCE, error: (m) => void log.push(`error:${m}`), timelineTimeoutMs: opts.timelineTimeoutMs });
   const stash = (...e: { sender: string; text: string }[]) =>
@@ -128,7 +132,7 @@ test("timeline recovery: an unseen prompt reaches the seed; a stashed one is not
   const m = x.rot.arm(ID)!;
   x.stash({ sender: "bbbbbbbb-9999", text: "stashed one" });
   assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
-  assert.deepEqual(x.w.timelineSince, [m.epoch * 1000]);
+  assert.deepEqual(x.w.timelineSince, [m.epoch * 1000 - 10 * 60 * 1000], "no failed turn on record: 10 min lookback");
   assert.equal(x.w.sent.length, 1);
   const seed = x.w.sent[0];
   assert.ok(seed.includes("Messages received while the context was refreshed:\n[from bbbbbbbb-9999] stashed one\n[from user] Continue: reply HELD-MSG-OK"));
@@ -230,4 +234,81 @@ test("settle gate: rows that never stop growing hit the bounded idle timeout and
   assert.equal(await rot.onReloaded(ID, claude), "failed:not-idle");
   assert.equal(cleared, false);
   assert.ok(errors.some((e) => e.includes("/clear was not sent")));
+});
+
+// ---- always-clear: recovery window and the run-2 replay
+const iso = (ms: number) => new Date(ms).toISOString();
+const um = (text: string, ms: number) => ({ item: { type: "user_message", text }, timestamp: iso(ms) });
+const am = (text: string, ms: number) => ({ item: { type: "assistant_message", text }, timestamp: iso(ms) });
+
+test("timelineUnansweredUserMessages: drops messages an assistant item follows, honours sinceMs", () => {
+  const entries = [um("early", 100), um("answered", 2000), am("ok", 2500), um("unanswered A", 3000), um("unanswered B", 3100)];
+  assert.deepEqual(timelineUnansweredUserMessages(entries, 1000).map((m) => m.text), ["unanswered A", "unanswered B"]);
+  assert.deepEqual(timelineUnansweredUserMessages(entries, 3050).map((m) => m.text), ["unanswered B"]);
+  assert.deepEqual(timelineUnansweredUserMessages([um("a", 5), am("r", 6)], 0), []);
+});
+
+test("recoverySinceMs: failed time when newer than arm-30min, else arm-10min", () => {
+  const arm = 10_000_000;
+  assert.equal(recoverySinceMs(arm - 29 * 60_000, arm), arm - 29 * 60_000);
+  assert.equal(recoverySinceMs(arm - 31 * 60_000, arm), arm - 10 * 60_000, "too old: lookback");
+  assert.equal(recoverySinceMs(undefined, arm), arm - 10 * 60_000);
+  assert.equal(recoverySinceMs(Number.NaN, arm), arm - 10 * 60_000);
+});
+
+test("recovery window: the read starts at the failed turn's time when recorded, else the 10 min lookback", async () => {
+  const x = world({ timeline: async () => [], failedAt: 700_000 });
+  x.rot.arm(ID);
+  assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
+  assert.deepEqual(x.w.timelineSince, [700_000]);
+  const y = world({ timeline: async () => [] });
+  const m2 = y.rot.arm(ID)!;
+  assert.equal(await y.rot.onReloaded(ID, claude), "seeded");
+  assert.deepEqual(y.w.timelineSince, [m2.epoch * 1000 - 10 * 60_000]);
+});
+
+test("run-2 replay: failed turn at T, instant completed turn, idle 41k refresh; hold arms, guard allows, seed carries Continue", async () => {
+  const T = 1_000_000 - 40_000; // the failed turn; the hold arms ~40 s later (fake clock)
+  const store = createTurnStore(memFs(), "/s/turns");
+  store.record(ID, "failed", T);
+  store.record(ID, "completed", T + 29_500, T + 29_500); // the instant phantom turn must not hide the failure
+  assert.equal(store.read(ID)!.failedAt, T);
+  // 1. decision: idle status, 41k, refresh -> clear first
+  const open = { rotationSeed: true, provider: "claude", purpose: "interactive", reason: "refresh", status: "idle", contextTokens: 41_000, thresholdTokens: 30_000 };
+  assert.equal(shouldClearFirst(open), true);
+  // 2. the timeline: Continue arrived 25 ms before the arm, nothing answered it
+  const entries = [
+    um("earlier work", T - 60_000), am("done", T - 50_000),
+    { item: { type: "system_error", text: "Claude stopped unexpectedly (exit code 143)" }, timestamp: iso(T) },
+    um(`Continue: reply HELD-MSG-OK\n\n${USER_TAG}`, T + 29_500),
+  ];
+  const x = world({ timeline: async (_id, since) => timelineUnansweredUserMessages(entries, since), failedAt: store.read(ID)!.failedAt });
+  const marker = x.rot.arm(ID)!;
+  // 3. resume-guard (mirror): above the threshold, this agent's marker armed -> allow
+  const snap = { status: "idle", lastUsage: { contextWindowUsedTokens: 41_000 } };
+  assert.equal(requiresClearFirst("refresh", snap, 30_000), true);
+  assert.equal(isArmedMarker(marker), true);
+  assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
+  assert.deepEqual(x.w.timelineSince, [T], "window starts at the failed turn");
+  const seed = x.w.sent[0];
+  assert.ok(seed.includes("[from user] Continue: reply HELD-MSG-OK"), seed);
+  assert.ok(!seed.includes("earlier work"));
+});
+
+test("run-1 order (message sent after the reload) still works: stash and no-timeline path", async () => {
+  const x = world({ timeline: async () => [] });
+  x.rot.arm(ID);
+  x.stash({ sender: "user", text: "Continue: reply HELD-MSG-OK" });
+  assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
+  assert.ok(x.w.sent[0].includes("[from user] Continue: reply HELD-MSG-OK"));
+});
+
+test("recovery window: a message answered by an assistant item is not re-delivered", async () => {
+  const arm = 1_000_000;
+  const entries = [um("answered question", arm - 5 * 60_000), am("the answer", arm - 4 * 60_000), um("pending one", arm - 1000)];
+  const x = world({ timeline: async (_id, since) => timelineUnansweredUserMessages(entries, since) });
+  x.rot.arm(ID);
+  assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
+  assert.ok(x.w.sent[0].includes("pending one"));
+  assert.ok(!x.w.sent[0].includes("answered question"));
 });

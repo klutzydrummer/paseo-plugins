@@ -18,6 +18,17 @@ export function shouldBlockResume(snapshot: ResumeSnapshot, thresholdTokens: num
   return typeof tokens === "number" && tokens > thresholdTokens;
 }
 
+/**
+ * Mirror of context-compact's shouldClearFirst size test (plugins do not share code): a "refresh" or "resume" whose
+ * recorded context is above the threshold, whatever the live status. A missing or non-finite count counts as above
+ * (fail closed). Such an open is allowed only when this agent's clear-first hold is armed.
+ */
+export function requiresClearFirst(reason: string | undefined, snapshot: ResumeSnapshot, thresholdTokens: number): boolean {
+  if (reason !== "refresh" && reason !== "resume") return false;
+  const used = snapshot.lastUsage?.contextWindowUsedTokens;
+  return typeof used !== "number" || !Number.isFinite(used) || used > thresholdTokens;
+}
+
 /** `60000` -> `~60k`. */
 export const approxK = (tokens: number): string => `~${Math.round(tokens / 1000)}k`;
 
@@ -41,9 +52,9 @@ export function isArmedMarker(json: unknown): boolean {
   return !!m && typeof m === "object" && m.state === "armed" && typeof m.nonce === "string" && m.nonce.length > 0;
 }
 
-export function logLine(agentId: string, tokens: number, thresholdTokens: number): string {
+export function logLine(agentId: string, tokens: number, thresholdTokens: number, status: string = "error"): string {
   return (
-    `[resume-guard] ${agentId.slice(0, 8)} blocked: status error, ${approxK(tokens)} tokens > ` +
+    `[resume-guard] ${agentId.slice(0, 8)} blocked: status ${status},${approxK(tokens)} tokens > ` +
     `${approxK(thresholdTokens)} threshold`
   );
 }

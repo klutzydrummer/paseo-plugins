@@ -80,3 +80,44 @@ test("arm fails -> the open hook throws a plain sentence and the seed sequence n
     console.error = origErr;
   }
 });
+
+test("turn_ended logs and records every turn; an instant completed turn keeps the failure time; archive deletes the record", async () => {
+  const state = path.join(process.env.XDG_STATE_HOME!, "paseo-plugins", "context-compact", "turns");
+  const settings = { enabled: false, providers: ["claude"], rotationSeed: true, clearFirstThresholdTokens: 30_000, compactPct: 60, windowTokens: 1_000_000, handoffPct: 0, hardHandoffPct: 0, nudgeLabelKey: "", nudgeLabelValue: "" };
+  const hooks: Record<string, (e: any, ctx: any) => any> = {};
+  const server: any = {
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: settings }) }),
+    addHook: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    on: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+    before: (name: string, fn: any) => ((hooks[name] = fn), () => {}),
+  };
+  const { default: contribute } = await import(pathToFileURL(path.resolve(import.meta.dirname, "../index.server.ts")).href);
+  const lines: string[] = [];
+  const origLog = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    contribute(server);
+    const paseo = { agents: { ref: () => ({}) } };
+    const agent = { id: ID };
+    const file = path.join(state, `${ID}.json`);
+    await hooks["agent.turn_ended"]({ agent, outcome: { kind: "failed" }, timeline: [] }, { paseo });
+    const failed = JSON.parse(fsReal.readFileSync(file, "utf8"));
+    assert.equal(failed.kind, "failed");
+    assert.equal(failed.failedAt, failed.at);
+    assert.equal(fsReal.statSync(file).mode & 0o777, 0o600);
+    assert.equal(fsReal.statSync(state).mode & 0o777, 0o700);
+    hooks["agent.turn_started"]({ agent }, { paseo });
+    await hooks["agent.turn_ended"]({ agent, outcome: { kind: "completed" }, timeline: [] }, { paseo });
+    const after = JSON.parse(fsReal.readFileSync(file, "utf8"));
+    assert.equal(after.kind, "completed");
+    assert.equal(after.failedAt, failed.at, "the instant completed turn keeps the failure time");
+    assert.ok(typeof after.startedAt === "number");
+    assert.ok(lines.some((l) => /turn_ended 0a1b2c3d kind=failed dur=\?/.test(l)), lines.join("\n"));
+    assert.ok(lines.some((l) => /turn_ended 0a1b2c3d kind=completed dur=\d+/.test(l)), lines.join("\n"));
+    assert.deepEqual(fsReal.readdirSync(state).filter((n) => n.includes(".tmp.")), []);
+    await hooks["agent.archived"]({ agent }, { paseo });
+    assert.equal(fsReal.existsSync(file), false, "archive deletes the turn record");
+  } finally {
+    console.log = origLog;
+  }
+});

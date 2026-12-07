@@ -4,6 +4,7 @@
 
 import type { StowFs } from "./stow.ts";
 import { isValidAgentId } from "./stow.ts";
+import { recoverySinceMs } from "./turnrecord.ts";
 import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, paseoTagSender, stripPaseoTag, type HeldMessage, type Hold } from "./hold.ts";
 
 export const SEED_CAP_CHARS = 40_000;
@@ -54,6 +55,26 @@ export function timelineUserMessages(entries: readonly any[], sinceMs: number): 
     out.push({ at, sender: paseoTagSender(item.text) ?? "user", text: item.text });
   }
   return out;
+}
+
+/**
+ * Timeline user messages stamped at or after `sinceMs` that NO assistant item follows (entries are in timeline order,
+ * oldest first). A message that got an answer is part of the delta, not a held one. Text is raw (tag included).
+ */
+export function timelineUnansweredUserMessages(entries: readonly any[], sinceMs: number): HeldMessage[] {
+  let pending: HeldMessage[] = [];
+  for (const e of entries) {
+    const item = e?.item;
+    if (typeof item?.type === "string" && item.type.startsWith("assistant")) {
+      pending = [];
+      continue;
+    }
+    if (item?.type !== "user_message" || typeof item.text !== "string") continue;
+    const at = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : typeof e.timestamp === "number" ? e.timestamp : NaN;
+    if (!Number.isFinite(at) || at < sinceMs) continue;
+    pending.push({ at, sender: paseoTagSender(item.text) ?? "user", text: item.text });
+  }
+  return pending;
 }
 
 /**
@@ -285,6 +306,8 @@ export interface RotationDeps {
   readTranscript(agentId: string): Promise<string | null>;
   /** User messages from Paseo's timeline stamped at or after `sinceMs` (raw text, tag included). Optional: unset = stash only. */
   readHeldFromTimeline?(agentId: string, sinceMs: number): Promise<HeldMessage[]>;
+  /** End time (epoch ms) of the agent's last failed or canceled turn, if recorded; starts the timeline recovery window. */
+  lastFailedTurnAt?(agentId: string): number | undefined;
   sleep?(ms: number): Promise<void>;
 }
 
@@ -460,7 +483,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     // Build the final seed only now (clear confirmed): nonce from the marker, held messages from the stash.
     const marker = hold?.read(agentId) ?? null;
     let fromTimeline: HeldMessage[] = [];
-    if (marker && deps.readHeldFromTimeline) fromTimeline = await readTimeline(agentId, marker.epoch * 1000);
+    if (marker && deps.readHeldFromTimeline) fromTimeline = await readTimeline(agentId, recoverySinceMs(deps.lastFailedTurnAt?.(agentId), marker.epoch * 1000));
     const held = hold ? mergeHeld(hold.readStash(agentId), fromTimeline, marker?.nonce) : [];
     let text = p.text;
     if (p.delta && p.deltaFile) {

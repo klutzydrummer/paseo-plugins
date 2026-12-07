@@ -62,11 +62,18 @@ with a statement that no handoff exists.
 - Claude agents only; at most one seed per agent per 10 minutes; the pending seed is persisted before the `/clear`, so a
   daemon restart re-delivers it. Setting `rotationSeed` (default on) turns the feature off.
 
-### Open hold (clear-first open of an errored agent)
+### Open hold (clear-first open of an agent above the threshold)
 
-Opening (`refresh` or `resume`) an agent whose status is `error` and whose context is above `clearFirstThresholdTokens`
-(default 30,000, keep it equal to resume-guard's threshold) clears and seeds it before it can take a turn; a `refresh` of an
-errored agent does so at any size.
+Opening (`refresh` or `resume`) an agent whose context is above `clearFirstThresholdTokens` (default 30,000, keep it equal to
+resume-guard's threshold) clears and seeds it before it can take a turn, whatever its live status (the status races: a message
+sent during a reload can make an errored agent read `idle`). Unreadable context size counts as above. Below the threshold only a
+`refresh` of an errored agent still takes this path.
+
+- **Turn record:** every `agent.turn_ended` is logged (`turn_ended <id8> kind=<kind> dur=<ms>`) and recorded in
+  `$XDG_STATE_HOME/paseo-plugins/context-compact/turns/<agentId>.json` (`{kind, at, startedAt?, failedAt?}`, 0600, atomic; deleted on
+  archive). It never affects the clear decision; it only starts the held-message recovery window: the last failed or canceled
+  turn's time when it is newer than 30 min before the arm, else 10 min before the arm. Timeline user messages in that window that
+  no assistant item follows are added to the seed's held section (de-duplicated with the stash).
 
 - **Marker:** before `agent.open.before` returns, the plugin writes `$XDG_STATE_HOME/paseo-plugins/context-compact/hold/<agentId>.json`
   (`{epoch, nonce, state: "armed", attempts, maxAttempts}`, 0600, atomic). If it cannot be written, the open is refused with

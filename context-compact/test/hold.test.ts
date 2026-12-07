@@ -48,19 +48,35 @@ function world(opts: { clearWorks?: boolean; capChars?: number; status?: () => s
 const settle = () => new Promise((r) => setImmediate(r));
 
 // ---- open.before decision
-test("clear-first arms only for errored + (refresh | resume above threshold)", () => {
+test("clear-first: refresh|resume above the threshold, any status; unreadable usage fails closed; errored refresh below stays", () => {
   const base = { rotationSeed: true, provider: "claude", purpose: "interactive", reason: "resume", status: "error", contextTokens: 92_000, thresholdTokens: 30_000 };
   assert.equal(shouldClearFirst(base), true);
   assert.equal(shouldClearFirst({ ...base, reason: "refresh" }), true);
-  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000 }), false, "not above the threshold");
-  assert.equal(shouldClearFirst({ ...base, contextTokens: undefined }), false);
-  assert.equal(shouldClearFirst({ ...base, status: "idle" }), false);
-  assert.equal(shouldClearFirst({ ...base, status: "running" }), false);
+  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000 }), false, "not above the threshold (resume)");
+  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000, reason: "refresh" }), true, "errored refresh below stays on the rotation path");
+  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000, reason: "refresh", status: "idle" }), false, "no new guard below the threshold");
   assert.equal(shouldClearFirst({ ...base, reason: "create" }), false);
   assert.equal(shouldClearFirst({ ...base, reason: "import" }), false);
   assert.equal(shouldClearFirst({ ...base, provider: "codex" }), false);
   assert.equal(shouldClearFirst({ ...base, purpose: "background" }), false);
   assert.equal(shouldClearFirst({ ...base, rotationSeed: false }), false);
+});
+
+test("clear-first decision table: status x tokens x reason", () => {
+  const base = { rotationSeed: true, provider: "claude", purpose: "interactive", thresholdTokens: 30_000 };
+  const tokens: [string, number | undefined][] = [["below", 10_000], ["at", 30_000], ["above", 41_000], ["undefined", undefined], ["NaN", Number.NaN]];
+  for (const status of ["idle", "error", "running", undefined]) {
+    for (const [tname, contextTokens] of tokens) {
+      for (const reason of ["refresh", "resume", "create"]) {
+        let want = false;
+        if (reason !== "create") {
+          const unreadable = contextTokens === undefined || Number.isNaN(contextTokens);
+          want = unreadable || contextTokens! > 30_000 || (reason === "refresh" && status === "error");
+        }
+        assert.equal(shouldClearFirst({ ...base, reason, status, contextTokens }), want, `${status} ${tname} ${reason}`);
+      }
+    }
+  }
 });
 
 // ---- marker format (must match the hook reference)

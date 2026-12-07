@@ -7,7 +7,8 @@ import fsNode from "node:fs";
 import { createLabelStore } from "./shared/labels";
 import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
 import { shouldClearFirst } from "./shared/hold";
-import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUserMessages } from "./shared/rotation";
+import { createTurnStore } from "./shared/turnrecord";
+import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUnansweredUserMessages } from "./shared/rotation";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -43,6 +44,8 @@ const PLUGIN_STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(HOME,
 // Prompt hold (markers, stash, retry requests) shared with the managed UserPromptSubmit hook, and the flag file that
 // tells resume-guard "clear-first is armed" ({pid, at}, refreshed on every poll).
 const HOLD_DIR = path.join(PLUGIN_STATE_DIR, "hold");
+// Last-turn record per agent (recovery window only): turns/<agentId>.json.
+const TURNS_DIR = path.join(PLUGIN_STATE_DIR, "turns");
 const CLEAR_FIRST_FLAG = path.join(PLUGIN_STATE_DIR, "clear-first.json");
 const HOLD_POLL_MS = 5000;
 
@@ -257,6 +260,8 @@ export default function contribute(server: PluginServerContext) {
   // confirmClear(agentId, sentAtMs, {timeoutMs = 20000, pollMs = 250}): plain code, no model call. Success iff the
   // transcript has a /clear marker row stamped >= sentAtMs - 1 s AND the agent is idle.
   const confirmClear = makeConfirmClear({ readTail: readTranscriptTail, getStatus: rotationStatus });
+  const turns = createTurnStore(fsNode, TURNS_DIR);
+  const turnStarts = new Map<string, number>();
   const rotation = createRotation({
     sendClear: (id) => sdk.agents.ref(id).send("/clear"),
     confirmClear: (id, sentAtMs) => confirmClear(id, sentAtMs),
@@ -266,8 +271,9 @@ export default function contribute(server: PluginServerContext) {
     // Entries are {item: {type: "user_message", text}, timestamp: ISO}; a prompt the /clear race dropped is still here.
     readHeldFromTimeline: async (id, sinceMs) => {
       const page = await sdk.agents.ref(id).timeline.refetch({ direction: "tail", limit: 50, projection: "canonical" });
-      return timelineUserMessages(page?.entries ?? [], sinceMs);
+      return timelineUnansweredUserMessages(page?.entries ?? [], sinceMs);
     },
+    lastFailedTurnAt: (id) => turns.read(id)?.failedAt,
   }, {
     error: (m) => console.error(`[context-compact] ${m}`),
     dir: ROTATION_DIR,
@@ -403,6 +409,8 @@ export default function contribute(server: PluginServerContext) {
   const removeArchive = server.on("agent.archived", ({ agent }) => {
     try {
       rotation.forget(agent.id);
+      turns.forget(agent.id);
+      turnStarts.delete(agent.id);
     } catch (error) {
       console.error("[context-compact] archive cleanup failed:", (error as Error)?.message ?? error);
     }
@@ -419,9 +427,27 @@ export default function contribute(server: PluginServerContext) {
     return { ...request, env: { ...request.env, ...env } };
   });
 
+  const removeTurnStart = server.on("agent.turn_started", ({ agent }) => {
+    turnStarts.set(agent.id, Date.now());
+  });
+
   const removeTurn = server.on("agent.turn_ended", async (event, { paseo }) => {
     const { agent, outcome } = event;
     sdk = paseo;
+    // Log and record every turn end (before any early return). The record only starts the held-message recovery window.
+    {
+      const endedAt = Date.now();
+      const startedAt = turnStarts.get(agent.id);
+      turnStarts.delete(agent.id);
+      console.log(
+        `[context-compact] turn_ended ${agent.id.slice(0, 8)} kind=${outcome.kind} dur=${startedAt === undefined ? "?" : endedAt - startedAt}`,
+      );
+      try {
+        turns.record(agent.id, outcome.kind, endedAt, startedAt);
+      } catch (error) {
+        console.error(`[context-compact] ${agent.id.slice(0, 8)} turn record not written:`, (error as Error)?.message ?? error);
+      }
+    }
     // Hooks have a 30 s timeout; run the clear -> idle -> text sequence detached. The entry is deleted
     // synchronously, so a second turn_ended cannot repeat it.
     if (stow.has(agent.id) && outcome.kind === "completed") {
@@ -476,6 +502,7 @@ export default function contribute(server: PluginServerContext) {
     removeOpen();
     removeTools();
     removeTurn();
+    removeTurnStart();
     removeClose();
     removeArchive();
     clearInterval(holdTimer);

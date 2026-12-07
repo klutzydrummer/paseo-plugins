@@ -36,10 +36,12 @@ export interface HeldMessage {
 }
 
 /**
- * Does an open go into the clear-and-seed path (and so arm the hold first)? Claude, interactive, rotationSeed on,
- * agent status "error", and either a "refresh" (ZeroSub's failover reload, any context size: the limit-rotation path)
- * or a "resume" whose recorded context is above the threshold (the same lastUsage.contextWindowUsedTokens > threshold
- * test resume-guard applies). Anything else is unchanged.
+ * Does an open go into the clear-and-seed path (and so arm the hold first)? Claude, interactive, rotationSeed on, and
+ * a "refresh" or "resume" whose recorded context (lastUsage.contextWindowUsedTokens) is ABOVE the threshold, whatever
+ * the live status (the status races: a send that beats a reload makes an errored agent read "idle"). A missing or
+ * non-finite token count counts as above (fail closed: a clear costs one handoff, a resume of a full context costs a
+ * paid turn). At or below the threshold only the old case stays: a refresh of an errored agent (ZeroSub's limit
+ * rotation). Anything else is unchanged.
  */
 export function shouldClearFirst(i: {
   rotationSeed: boolean;
@@ -50,9 +52,12 @@ export function shouldClearFirst(i: {
   contextTokens: number | undefined;
   thresholdTokens: number;
 }): boolean {
-  if (!i.rotationSeed || i.provider !== "claude" || i.purpose !== "interactive" || i.status !== "error") return false;
-  if (i.reason === "refresh") return true;
-  return i.reason === "resume" && typeof i.contextTokens === "number" && i.contextTokens > i.thresholdTokens;
+  if (!i.rotationSeed || i.provider !== "claude" || i.purpose !== "interactive") return false;
+  if (i.reason !== "refresh" && i.reason !== "resume") return false;
+  const t = i.contextTokens;
+  if (typeof t !== "number" || !Number.isFinite(t)) return true;
+  if (t > i.thresholdTokens) return true;
+  return i.reason === "refresh" && i.status === "error";
 }
 
 /**

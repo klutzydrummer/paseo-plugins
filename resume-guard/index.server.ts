@@ -7,6 +7,7 @@ import {
   hasLimitEvidence,
   isArmedMarker,
   logLine,
+  requiresClearFirst,
   approxK,
   resolveRotationMinutes,
   resolveThreshold,
@@ -30,8 +31,8 @@ import { DEFAULT_ROTATION_EXEMPT_MINUTES, DEFAULT_THRESHOLD_TOKENS, resumeGuardS
 // "error" with limit evidence within RETRY_WINDOW_MS of an allow is re-allowed (max RETRY_MAX times, retry count in
 // memory only); after that window the one-shot is spent and the 30-min limit applies.
 //
-// Clear-first hold: context-compact's agent.open.before runs first and, for an errored "refresh" (any size) or
-// "resume" above its threshold, arms a hold marker for the agent (or throws, refusing the open). An armed marker
+// Clear-first hold: context-compact's agent.open.before runs first and, for a "refresh" or "resume" above its
+// threshold (any status; unreadable usage counts as above) or a refresh of an errored agent, arms a hold marker for the agent (or throws, refusing the open). An armed marker
 // for this agent is allowed through here, before the limit-evidence logic (which stays as a fallback).
 //
 // Known limit: a throw from agent.open.before surfaces to the client as the generic
@@ -199,7 +200,7 @@ export default function contribute(
       );
       return undefined;
     }
-    if (!shouldBlockResume(snapshot, threshold)) {
+    if (!requiresClearFirst(request.reason, snapshot, threshold) && !shouldBlockResume(snapshot, threshold)) {
       const tokens = snapshot.lastUsage?.contextWindowUsedTokens;
       console.log(
         `[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: allow ` +
@@ -242,7 +243,7 @@ export default function contribute(
         return undefined;
       }
     }
-    console.log(logLine(request.agentId, tokens, threshold));
+    console.log(logLine(request.agentId, tokens, threshold, String(snapshot.status ?? "unreadable")));
     throw new Error(buildDenyMessage());
   });
 
