@@ -9,7 +9,8 @@ import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
 import { shouldClearFirst } from "./shared/hold";
 import { createTurnStore } from "./shared/turnrecord";
 import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUnansweredUserMessages } from "./shared/rotation";
-import { logFire } from "./shared/firelog";
+import { logFire, roleOf } from "./shared/firelog";
+import { loadHandoffContext } from "./shared/handoffcontext";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -269,6 +270,12 @@ export default function contribute(server: PluginServerContext) {
     sendText: (id, text) => sdk.agents.ref(id).send(text),
     getStatus: rotationStatus,
     readTranscript,
+    // H5c: handoff file + ledger for orchestrated agents (registry lookup); any failure = the previous seed layout.
+    handoffContext: async (id) => {
+      const ref = sdk.agents.ref(id);
+      await ref.refresh();
+      return loadHandoffContext(id, { role: roleOf((ref as { title?: unknown }).title) });
+    },
     // Entries are {item: {type: "user_message", text}, timestamp: ISO}; a prompt the /clear race dropped is still here.
     readHeldFromTimeline: async (id, sinceMs) => {
       const page = await sdk.agents.ref(id).timeline.refetch({ direction: "tail", limit: 50, projection: "canonical" });

@@ -4,6 +4,7 @@
 
 import type { StowFs } from "./stow.ts";
 import { isValidAgentId } from "./stow.ts";
+import type { HandoffContext } from "./handoffcontext.ts";
 import { recoverySinceMs } from "./turnrecord.ts";
 import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, paseoTagSender, stripPaseoTag, type HeldMessage, type Hold } from "./hold.ts";
 
@@ -164,7 +165,7 @@ export function makeConfirmClear(d: ConfirmClearDeps, defaults: { timeoutMs?: nu
  * tool calls and results shortened (results to `toolResultCap` chars). Sidechain/meta rows and thinking are dropped.
  * `skipUserPrefix`: the first user row after the marker is dropped when it starts with this text (the injected handoff).
  */
-export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUserPrefix?: string } = {}): DeltaResult {
+export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUserPrefix?: string; sinceMs?: number } = {}): DeltaResult {
   const resultCap = opts.toolResultCap ?? TOOL_RESULT_CAP;
   const rows: any[] = [];
   for (const line of jsonl.split("\n")) {
@@ -189,6 +190,12 @@ export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUs
   const prefix = opts.skipUserPrefix?.trim();
   for (const row of rows.slice(start)) {
     if (row?.isSidechain || row?.isMeta) continue;
+    if (opts.sinceMs !== undefined) {
+      // Since the handoff file was updated: rows stamped at or before its mtime are in the file already. A row with no
+      // readable timestamp is kept (never lose a row to a missing stamp).
+      const ts = typeof row?.timestamp === "string" ? Date.parse(row.timestamp) : typeof row?.timestamp === "number" ? row.timestamp : NaN;
+      if (Number.isFinite(ts) && ts <= opts.sinceMs) continue;
+    }
     const role = row?.type;
     if (role !== "user" && role !== "assistant") continue;
     const content = row.message?.content;
@@ -234,6 +241,8 @@ export interface SeedInput {
   nonce?: string;
   /** Messages stashed by the prompt hook while the context was refreshed; always the END of the seed, never dropped. */
   held?: HeldMessage[];
+  /** Handoff file + ledger (see handoffcontext.ts). Unset = the previous seed layout, unchanged. */
+  ctx?: HandoffContext | null;
 }
 
 export interface SeedResult {
@@ -280,6 +289,16 @@ export function startsWithClearMarker(head: string): boolean {
   return false;
 }
 
+/** Header-only sections (no instructions): the handoff file, then the ledger. Empty string when there is neither. */
+export function ctxSections(ctx: HandoffContext | null | undefined): string {
+  if (!ctx) return "";
+  let out = "";
+  const f = ctx.handoffFile;
+  if (f) out += `Handoff file: ${f.path}${f.truncated ? ` (first ${f.content.length} chars)` : ""}\n${f.content}\n\n`;
+  if (ctx.ledger) out += `Ledger (${ctx.ledger.path})\n${ctx.ledger.text}\n\n`;
+  return out;
+}
+
 export function buildSeed(i: SeedInput): SeedResult {
   const limit = i.capChars ?? SEED_CAP_CHARS;
   const held = i.held ?? [];
@@ -289,11 +308,17 @@ export function buildSeed(i: SeedInput): SeedResult {
     "[context-compact rotation-seed] Your context was cleared after your session stopped with an error (for example a usage limit or an account switch). " +
     "Resume the work from the material below; do not redo finished steps.\n" +
     `${ENVELOPE_NOTE}\n\n` +
-    (i.handoff
+    (i.ctx?.handoffFile
+      ? ""
+      : i.handoff
       ? `Last stowed handoff (its file, if it names one, is the source of truth and wins on any conflict):\n${i.handoff}\n`
       : "No handoff on record: you never stowed one, so the transcript delta is the only record of your recent work.\n") +
-    "\n";
-  const scope = i.delta.markerFound ? "since your last /clear" : "(no /clear marker found: the whole readable transcript)";
+    (i.ctx?.handoffFile ? "" : "\n") +
+    ctxSections(i.ctx);
+  const sinceTs = i.ctx?.handoffFile ? new Date(i.ctx.handoffFile.mtimeMs).toISOString() : null;
+  const scope = sinceTs
+    ? `since the handoff file was updated (${sinceTs})`
+    : i.delta.markerFound ? "since your last /clear" : "(no /clear marker found: the whole readable transcript)";
   const inline = `${head}Transcript delta ${scope} (${i.delta.rows} entries, tool results shortened):\n${i.delta.text}${heldText}`;
   if (inline.length <= limit) return { text: inline };
   // Shrink the delta first: it moves to a file. The held messages stay at the end of the seed.
@@ -319,6 +344,8 @@ export interface RotationDeps {
   getStatus(agentId: string): Promise<string | undefined>;
   /** Raw Claude session jsonl for the agent, or null. */
   readTranscript(agentId: string): Promise<string | null>;
+  /** Handoff file + ledger for the agent (H5c); null/throw/unset = the previous seed layout. */
+  handoffContext?(agentId: string): Promise<HandoffContext | null> | HandoffContext | null;
   /** User messages from Paseo's timeline stamped at or after `sinceMs` (raw text, tag included). Optional: unset = stash only. */
   readHeldFromTimeline?(agentId: string, sinceMs: number): Promise<HeldMessage[]>;
   /** End time (epoch ms) of the agent's last failed or canceled turn, if recorded; starts the timeline recovery window. */
@@ -378,6 +405,7 @@ interface Pending {
   clearAt?: number;
   /** Seed parts: the final seed is built AFTER the clear is confirmed, so the held messages are current. */
   handoff?: string | null;
+  ctx?: HandoffContext | null;
   delta?: DeltaResult;
   deltaFile?: string;
 }
@@ -507,7 +535,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     for (const m of held) log(`${short} held message from ${m.sender.slice(0, 8)} at ${m.at}: delivered from ${m.source ?? "?"} (${m.text.length} chars)`);
     let text = p.text;
     if (p.delta && p.deltaFile) {
-      const seed = buildSeed({ handoff: p.handoff ?? null, delta: p.delta, deltaFile: p.deltaFile, capChars: o.capChars, nonce: marker?.nonce, held });
+      const seed = buildSeed({ handoff: p.handoff ?? null, delta: p.delta, deltaFile: p.deltaFile, capChars: o.capChars, nonce: marker?.nonce, held, ctx: p.ctx });
       text = seed.text;
       if (seed.fullDelta !== undefined) writeDeltaFile(p.deltaFile, seed.fullDelta);
     } else if (marker || held.length > 0) {
@@ -640,13 +668,19 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       lastSeedAt.set(agentId, now());
       const handoff = self.lastHandoff(agentId);
       const jsonl = await deps.readTranscript(agentId);
-      const delta = buildDelta(jsonl ?? "", { skipUserPrefix: handoff ?? undefined });
+      let ctx: HandoffContext | null = null;
+      try {
+        ctx = (await deps.handoffContext?.(agentId)) ?? null;
+      } catch {
+        ctx = null; // fail-open: previous seed layout
+      }
+      const delta = buildDelta(jsonl ?? "", { skipUserPrefix: handoff ?? undefined, sinceMs: ctx?.handoffFile?.mtimeMs });
       const deltaFile = `${deltaDir}/${agentId}.md`;
       // Probe seed (no held messages yet) decides nothing but the stored fallback text and the delta file for the
       // common case; the final seed is rebuilt after the clear is confirmed.
-      const probe = buildSeed({ handoff, delta, deltaFile, capChars: o.capChars });
+      const probe = buildSeed({ handoff, delta, deltaFile, capChars: o.capChars, ctx });
       if (probe.fullDelta !== undefined) writeDeltaFile(deltaFile, probe.fullDelta);
-      const p: Pending = { text: probe.text, at: now(), phase: "clear", handoff, delta, deltaFile };
+      const p: Pending = { text: probe.text, at: now(), phase: "clear", handoff, ctx, delta, deltaFile };
       writeJson(pendingDir, agentId, p); // before the /clear: a restart mid-sequence must not lose the seed
       const outcome = await deliver(agentId, p);
       if (outcome !== "seeded") return outcome;
