@@ -21,7 +21,14 @@ let
     inherit nodejs;
     # The lockfiles leave out peer deps (e.g. @getpaseo/client), as --legacy-peer-deps writes them;
     # without the flag npm asks the registry for those and the sandboxed build fails.
-    derivationArgs.npmFlags = [ "--legacy-peer-deps" ];
+    derivationArgs = {
+      npmFlags = [ "--legacy-peer-deps" ];
+      # The rewritten lockfiles (and npm's hidden one) name every fetched tarball by store path,
+      # which kept all tarballs in the closure next to the unpacked tree. node_modules runs without them.
+      postInstall = ''
+        rm -f "$out/package.json" "$out/package-lock.json" "$out/node_modules/.package-lock.json"
+      '';
+    };
     npmRoot = builtins.path { path = ./. + "/${d}"; name = "${d}-npm-root";
       filter = p: _: lib.elem (baseNameOf p) [ "package.json" "package-lock.json" ]; };
   });
