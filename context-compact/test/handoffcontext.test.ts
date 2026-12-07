@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadHandoffContext, ledgerTail, HANDOFF_FILE_CAP_CHARS, LEDGER_MAX_LINES, LEDGER_CAP_CHARS } from "../shared/handoffcontext.ts";
+import { loadHandoffContext, ledgerTail, HANDOFF_FILE_CAP_CHARS, LEDGER_MAX_LINES, LEDGER_CAP_CHARS } from "../server/handoffcontext.ts";
 import { buildDelta, buildSeed, createRotation, type RotationFs } from "../shared/rotation.ts";
 
 const ID = "aaaaaaaa-1111-2222-3333-444444444444";

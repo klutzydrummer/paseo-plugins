@@ -4,7 +4,7 @@
 
 import type { StowFs } from "./stow.ts";
 import { isValidAgentId } from "./stow.ts";
-import type { HandoffContext } from "./handoffcontext.ts";
+import type { HandoffContext } from "./handoff.ts";
 import { recoverySinceMs } from "./turnrecord.ts";
 import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, paseoTagSender, stripPaseoTag, type HeldMessage, type Hold } from "./hold.ts";
 
@@ -241,7 +241,7 @@ export interface SeedInput {
   nonce?: string;
   /** Messages stashed by the prompt hook while the context was refreshed; always the END of the seed, never dropped. */
   held?: HeldMessage[];
-  /** Handoff file + ledger (see handoffcontext.ts). Unset = the previous seed layout, unchanged. */
+  /** Handoff file + ledger (see server/handoffcontext.ts / shared/handoff.ts). Unset = the previous seed layout, unchanged. */
   ctx?: HandoffContext | null;
 }
 

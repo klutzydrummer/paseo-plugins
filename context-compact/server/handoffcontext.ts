@@ -6,19 +6,13 @@
 import * as nodeFs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { HandoffContext } from "../shared/handoff.ts";
 
 /** Inline bound for the handoff file (the whole seed cap is 40 000 chars; the file gets at most 12 000 of them). */
 export const HANDOFF_FILE_CAP_CHARS = 12_000;
 /** Ledger: last lines only, and never more than this many chars (a very long line cannot blow the seed). */
 export const LEDGER_MAX_LINES = 40;
 export const LEDGER_CAP_CHARS = 8_000;
-
-export interface HandoffContext {
-  slug: string;
-  /** Null: this role has no handoff file (or none exists yet); the chat part then stays "since the last /clear". */
-  handoffFile: { path: string; content: string; mtimeMs: number; truncated: boolean } | null;
-  ledger: { path: string; text: string } | null;
-}
 
 export interface LookupOptions {
   home?: string;

@@ -9,8 +9,8 @@ import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
 import { shouldClearFirst } from "./shared/hold";
 import { createTurnStore } from "./shared/turnrecord";
 import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUnansweredUserMessages } from "./shared/rotation";
-import { logFire, roleOf } from "./shared/firelog";
-import { loadHandoffContext } from "./shared/handoffcontext";
+import { logFire, roleOf } from "./server/firelog";
+import { loadHandoffContext } from "./server/handoffcontext";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
