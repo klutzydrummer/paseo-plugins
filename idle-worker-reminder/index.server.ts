@@ -8,6 +8,8 @@ import {
   parentToAlert, parseDelay, reminderText, seedOnFirstPass, shouldNudge, takePending,
   type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported, type Store,
 } from "./shared/decision";
+import { PING_POLL_MS } from "./shared/ping";
+import { newPingState, relayPings } from "./server/ping";
 
 // idle-worker-reminder: WARN ONLY. Never archives. After a worker's turn ends and nothing happens for the delay,
 // append one timeline row to the worker and send one line to its parent. A new turn re-arms; an archive cancels.
@@ -228,7 +230,29 @@ export default function contribute(server: PluginServerContext) {
   }, POLL_MS);
   poll.unref?.();
 
+  // Sandbox PING relay (see server/ping.ts): guests drop a PING file; the parent gets it as labelled data.
+  const pingState = newPingState();
+  const orchRoot = path.join(os.homedir(), ".cache", "orch");
+  let pinging = false;
+  const pingPoll = setInterval(async () => {
+    if (!api || pinging) return;
+    pinging = true;
+    const paseo = api;
+    try {
+      const page = await paseo.agents.list();
+      const sent = await relayPings({
+        entries: page.entries, root: orchRoot, state: pingState,
+        send: (parent, text) => paseo.agents.ref(parent).send(text).then(() => undefined),
+        log: (m) => console.log(`[idle-worker-reminder] ${m}`),
+      });
+      for (const id of sent) console.log(`[idle-worker-reminder] ping ${id.slice(0, 8)} relayed`);
+    } catch (e) { console.error("[idle-worker-reminder] ping poll failed:", (e as Error)?.message ?? e); }
+    finally { pinging = false; }
+  }, PING_POLL_MS);
+  pingPoll.unref?.();
+
   return () => {
+    clearInterval(pingPoll);
     for (const id of [...timers.keys()]) cancel(id);
     for (const t of closeTimers.values()) clearTimeout(t);
     closeTimers.clear();
