@@ -37,6 +37,7 @@ Agents get `stow_handoff(text)` (Paseo >= 0.15.0), top-level or child; it does n
 npm install
 npm run typecheck
 npm test
+npm run bundle-check   # builds the plugin offline with the same compiler Paseo runs on reload (catches shared/ Node imports); run before merge
 paseo plugin add ./context-compact    # from a clone of this repository
 ```
 

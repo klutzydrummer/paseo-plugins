@@ -4,7 +4,6 @@
 //   <dir>/<id>.retry  {epoch}, written by the hook when a failed marker has attempts left
 // Pure helpers over an injected fs. Plain code only; nothing here talks to an agent.
 
-import { randomBytes } from "node:crypto";
 import { isValidAgentId } from "./stow.ts";
 
 export const HOLD_MAX_ATTEMPTS = 3;
@@ -68,7 +67,9 @@ export function isArmedMarker(json: unknown): boolean {
   return !!m && typeof m === "object" && m.state === "armed" && typeof m.nonce === "string" && m.nonce.length > 0;
 }
 
-export const newNonce = () => randomBytes(16).toString("hex");
+/** 128 random bits as hex, from the Web Crypto global (shared/ may not import Node modules). */
+export const newNonce = () =>
+  Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 export function createHold(fs: HoldFs, dir: string, now: () => number, makeNonce: () => string = newNonce) {
   const path = (id: string, ext: string) => `${dir}/${id}.${ext}`;

@@ -12,6 +12,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "bundle-check": "node ../tools/bundle-check.mjs .",
     "test": "node --test test/*.test.ts"
   },
   "devDependencies": {

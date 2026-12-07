@@ -45,4 +45,5 @@ After editing: `paseo plugin reload resume-guard`. Requires Paseo >=0.15.0.
 npm install
 npm run typecheck
 npm test
+npm run bundle-check   # builds the plugin offline with the same compiler Paseo runs on reload (catches shared/ Node imports); run before merge
 ```
