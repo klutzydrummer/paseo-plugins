@@ -67,6 +67,23 @@ export function isArmedMarker(json: unknown): boolean {
   return !!m && typeof m === "object" && m.state === "armed" && typeof m.nonce === "string" && m.nonce.length > 0;
 }
 
+/** Paseo's envelope tag on a delivered prompt (the managed hook strips the same pattern before stashing). */
+export const PASEO_TAG_RE = /<paseo-message\b[^>]*?\/>|<paseo-message\b[^>]*>.*?<\/paseo-message>/gs;
+
+/** The prompt body with every Paseo envelope tag removed, trimmed. A tag-only prompt becomes "". */
+export function stripPaseoTag(text: string): string {
+  return text.replace(PASEO_TAG_RE, "").trim();
+}
+
+/** The sending agent's id from a Paseo envelope tag (`source-agent-id="..."`), or undefined (a user prompt). */
+export function paseoTagSender(text: string): string | undefined {
+  for (const m of text.matchAll(PASEO_TAG_RE)) {
+    const id = /\bsource-agent-id="([^"]+)"/.exec(m[0])?.[1];
+    if (id) return id;
+  }
+  return undefined;
+}
+
 /** 128 random bits as hex, from the Web Crypto global (shared/ may not import Node modules). */
 export const newNonce = () =>
   Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -158,6 +175,10 @@ export function createHold(fs: HoldFs, dir: string, now: () => number, makeNonce
       }
     },
     removeRetry: (id: string) => unlink(path(id, "retry")),
+    /** Seed sent: the marker goes (new prompts pass the hook again); the stash stays for the post-seed re-read. */
+    release(id: string) {
+      unlink(path(id, "json"));
+    },
     /** Success or archive: marker, stash and retry all go. */
     clearAll(id: string) {
       for (const ext of ["json", "stash", "retry"]) unlink(path(id, ext));

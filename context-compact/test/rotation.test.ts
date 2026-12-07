@@ -160,7 +160,7 @@ test("inflight expires: a hung attempt does not wedge the agent forever", async 
     sendClear: async (id) => void log.push(`clear:${id}`), confirmClear: async () => true,
     sendText: async (id) => void log.push(`text:${id}`),
     getStatus: async (id) => (log.includes("hung") ? "idle" : (log.push("hung"), await new Promise<never>(() => {}))),
-    readTranscript: async () => "",
+    readTranscript: async () => "", sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", fs, now: () => fs.t.now });
   void rot.onReloaded(ID, { provider: "claude", enabled: true }); // never settles
   await new Promise((r) => setImmediate(r));
@@ -190,7 +190,7 @@ test("pending seed persisted before /clear; removed after delivery", async () =>
     confirmClear: async () => true,
     sendText: async () => {},
     getStatus: async () => "idle",
-    readTranscript: async () => "",
+    readTranscript: async () => "", sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", fs, now: () => fs.t.now });
   await rot.onReloaded(ID, { provider: "claude", enabled: true });
   assert.equal(seenBeforeClear, true);
@@ -202,7 +202,7 @@ test("restart mid-sequence: seed phase without a fresh marker clears again and c
   const crash = createRotation({
     sendClear: async () => {}, confirmClear: async () => true,
     sendText: async () => { throw new Error("daemon died"); },
-    getStatus: async () => "idle", readTranscript: async () => "",
+    getStatus: async () => "idle", readTranscript: async () => "", sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", fs, now: () => fs.t.now });
   assert.equal(await crash.onReloaded(ID, { provider: "claude", enabled: true }), "failed");
   assert.deepEqual(JSON.parse(fs.files.get(`/s/pending/${ID}.json`)!.data).phase, "seed");
@@ -211,7 +211,7 @@ test("restart mid-sequence: seed phase without a fresh marker clears again and c
   const fresh = createRotation({
     sendClear: async () => void log.push("clear"), confirmClear: async () => (log.push("confirm"), true),
     sendText: async (_id, t) => void log.push(`text:${t.slice(0, 25)}`),
-    getStatus: async () => "idle", readTranscript: async () => "",
+    getStatus: async () => "idle", readTranscript: async () => "", sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", fs, now: () => fs.t.now });
   assert.equal(fresh.load(), 1);
   assert.equal(await fresh.resumePending(), 1);

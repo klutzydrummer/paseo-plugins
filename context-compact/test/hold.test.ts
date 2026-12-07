@@ -188,7 +188,7 @@ test("clear order: held messages read AFTER the confirm (a message arriving duri
     sendClear: async () => { x.w.transcript += `${stamped(x.fs.t.now + 50)}\n`; },
     confirmClear: async () => { confirmCalls.n++; x.stash({ sender: "late", text: "ARRIVED DURING CLEAR" }); return true; },
     sendText: async (_i, t) => void x.w.sent.push(t),
-    getStatus: async () => "idle", readTranscript: async () => "",
+    getStatus: async () => "idle", readTranscript: async () => "", sleep: async (ms) => { x.fs.t.now += ms; },
   }, { dir: "/s", holdDir: H, fs: x.fs, now: () => x.fs.t.now });
   assert.equal(await rot.onReloaded(ID, claude), "seeded");
   assert.ok(x.w.sent[0].endsWith("[from late] ARRIVED DURING CLEAR"));
@@ -288,7 +288,7 @@ test("retry: one in flight per agent", async () => {
   const gate = new Promise<void>((r) => (release = r));
   const rot = createRotation({
     sendClear: async () => {}, confirmClear: async () => true, sendText: async () => {},
-    getStatus: async () => { await gate; return "idle"; }, readTranscript: async () => "",
+    getStatus: async () => { await gate; return "idle"; }, readTranscript: async () => "", sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", holdDir: H, fs, now: () => fs.t.now });
   rot.arm(ID);
   fs.files.set(`${H}/${ID}.json`, { data: JSON.stringify({ epoch: 1, nonce: "n", state: "failed", reason: "x", attempts: 1, maxAttempts: 3 }), mtime: 1 });

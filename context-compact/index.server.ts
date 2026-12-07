@@ -7,7 +7,7 @@ import fsNode from "node:fs";
 import { createLabelStore } from "./shared/labels";
 import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
 import { shouldClearFirst } from "./shared/hold";
-import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker } from "./shared/rotation";
+import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUserMessages } from "./shared/rotation";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -263,6 +263,11 @@ export default function contribute(server: PluginServerContext) {
     sendText: (id, text) => sdk.agents.ref(id).send(text),
     getStatus: rotationStatus,
     readTranscript,
+    // Entries are {item: {type: "user_message", text}, timestamp: ISO}; a prompt the /clear race dropped is still here.
+    readHeldFromTimeline: async (id, sinceMs) => {
+      const page = await sdk.agents.ref(id).timeline.refetch({ direction: "tail", limit: 50, projection: "canonical" });
+      return timelineUserMessages(page?.entries ?? [], sinceMs);
+    },
   }, {
     error: (m) => console.error(`[context-compact] ${m}`),
     dir: ROTATION_DIR,

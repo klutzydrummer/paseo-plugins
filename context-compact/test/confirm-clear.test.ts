@@ -129,7 +129,7 @@ function pendingWorld(transcript: string, confirm: boolean) {
   const log: string[] = [];
   const rot = createRotation({
     sendClear: async () => void log.push("clear"), confirmClear: async () => (log.push("confirm"), confirm), sendText: async (_i, t) => void log.push(`text:${t}`),
-    getStatus: async () => "idle", readTranscript: async () => transcript,
+    getStatus: async () => "idle", readTranscript: async () => transcript, sleep: async (ms) => { fs.t.now += ms; },
   }, { dir: "/s", fs, now: () => fs.t.now, error: () => {} });
   return { rot, fs, log };
 }

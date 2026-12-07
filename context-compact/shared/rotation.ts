@@ -4,7 +4,7 @@
 
 import type { StowFs } from "./stow.ts";
 import { isValidAgentId } from "./stow.ts";
-import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, type HeldMessage, type Hold } from "./hold.ts";
+import { createHold, HOLD_MAX_ATTEMPTS, HOLD_MIN_RETRY_GAP_MS, HOLD_STALE_MS, paseoTagSender, stripPaseoTag, type HeldMessage, type Hold } from "./hold.ts";
 
 export const SEED_CAP_CHARS = 40_000;
 export const TOOL_RESULT_CAP = 500;
@@ -30,6 +30,54 @@ export const CLEAR_SLACK_MS = 1000;
 export const CLEAR_CONFIRM_TIMEOUT_MS = 20_000;
 export const CLEAR_CONFIRM_POLL_MS = 250;
 export const PRE_CLEAR_IDLE_TIMEOUT_MS = 120_000;
+/** Before /clear: idle AND an unchanged transcript row count for this long (a prompt Paseo is still delivering). */
+export const PRE_CLEAR_SETTLE_MS = 1500;
+export const PRE_CLEAR_SETTLE_POLL_MS = 250;
+/** Bound on the Paseo timeline read for held-message recovery; on timeout the stash alone is used. */
+export const TIMELINE_READ_TIMEOUT_MS = 5000;
+export const ENVELOPE_NOTE = "A trailing <paseo-message .../> tag is Paseo's envelope for this message, not a separate message.";
+
+/** Non-empty lines of a transcript (a cheap row count for the settle gate). */
+export const transcriptRowCount = (jsonl: string | null) => (jsonl ? jsonl.split("\n").filter((l) => l.trim() !== "").length : 0);
+
+/**
+ * Timeline entries (Paseo `timeline.refetch`, canonical projection: `{item: {type, text}, timestamp: ISO string}`) to
+ * the user messages stamped at or after `sinceMs`. Text is returned raw (envelope tag included); the caller filters.
+ */
+export function timelineUserMessages(entries: readonly any[], sinceMs: number): HeldMessage[] {
+  const out: HeldMessage[] = [];
+  for (const e of entries) {
+    const item = e?.item;
+    if (item?.type !== "user_message" || typeof item.text !== "string") continue;
+    const at = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : typeof e.timestamp === "number" ? e.timestamp : NaN;
+    if (!Number.isFinite(at) || at < sinceMs) continue;
+    out.push({ at, sender: paseoTagSender(item.text) ?? "user", text: item.text });
+  }
+  return out;
+}
+
+/**
+ * Held messages for the seed: the stash, plus timeline user messages the hook never stashed (a prompt dropped by the
+ * /clear race). Timeline rows that are "/clear", carry the nonce (a seed), or are empty after the tag is stripped are
+ * skipped; de-dup is by stripped text.
+ */
+export function mergeHeld(stash: HeldMessage[], timeline: HeldMessage[], nonce: string | undefined): HeldMessage[] {
+  const seen = new Set<string>();
+  const out: HeldMessage[] = [];
+  for (const m of stash) {
+    const t = stripPaseoTag(m.text);
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push({ ...m, text: t });
+  }
+  for (const m of timeline) {
+    const t = stripPaseoTag(m.text);
+    if (!t || t === "/clear" || t.includes(CLEAR_MARKER) || (nonce && m.text.includes(nonce)) || seen.has(t)) continue;
+    seen.add(t);
+    out.push({ at: m.at, sender: paseoTagSender(m.text) ?? m.sender ?? "user", text: t });
+  }
+  return out;
+}
 
 function blockText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -118,7 +166,8 @@ export function buildDelta(jsonl: string, opts: { toolResultCap?: number; skipUs
     const blocks: any[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
     for (const b of blocks) {
       if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
-        const t = b.text.trim();
+        const t = role === "user" ? stripPaseoTag(b.text) : b.text.trim();
+        if (!t) continue; // a user row that was only Paseo's envelope tag
         if (role === "user") {
           if (t.includes(CLEAR_MARKER) || t.startsWith("<local-command-")) continue;
           if (!skipped && prefix && t.startsWith(prefix)) {
@@ -202,7 +251,8 @@ export function buildSeed(i: SeedInput): SeedResult {
   const head =
     (i.nonce ? `[context-compact seed ${i.nonce}]\n` : "") +
     "[context-compact rotation-seed] Your context was cleared after your session stopped with an error (for example a usage limit or an account switch). " +
-    "Resume the work from the material below; do not redo finished steps.\n\n" +
+    "Resume the work from the material below; do not redo finished steps.\n" +
+    `${ENVELOPE_NOTE}\n\n` +
     (i.handoff
       ? `Last stowed handoff (its file, if it names one, is the source of truth and wins on any conflict):\n${i.handoff}\n`
       : "No handoff on record: you never stowed one, so the transcript delta is the only record of your recent work.\n") +
@@ -233,6 +283,8 @@ export interface RotationDeps {
   getStatus(agentId: string): Promise<string | undefined>;
   /** Raw Claude session jsonl for the agent, or null. */
   readTranscript(agentId: string): Promise<string | null>;
+  /** User messages from Paseo's timeline stamped at or after `sinceMs` (raw text, tag included). Optional: unset = stash only. */
+  readHeldFromTimeline?(agentId: string, sinceMs: number): Promise<HeldMessage[]>;
   sleep?(ms: number): Promise<void>;
 }
 
@@ -256,6 +308,10 @@ export interface RotationOptions {
   error?: (msg: string) => void;
   /** Bound on waiting for a running agent to go idle before the /clear (default 120 s). */
   preClearIdleTimeoutMs?: number;
+  /** Idle + unchanged transcript row count must hold this long before /clear (default 1.5 s). */
+  preClearSettleMs?: number;
+  /** Bound on the timeline read (default 5 s). */
+  timelineTimeoutMs?: number;
   /** Prompt-hold dir (markers, stash, retry files shared with the managed hook). Unset = no hold. */
   holdDir?: string;
   makeNonce?: () => string;
@@ -374,11 +430,24 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       }
     }
     if (!confirmed) {
-      // Never clear under a running turn: wait (bounded) for idle first.
+      // Never clear under a running turn, nor while Paseo may still be delivering a prompt: wait (bounded) until the
+      // agent is idle AND the transcript row count has not changed for the settle period.
       const deadline = now() + (o.preClearIdleTimeoutMs ?? PRE_CLEAR_IDLE_TIMEOUT_MS);
-      while ((await deps.getStatus(agentId)) !== "idle") {
-        if (now() >= deadline) return fail("failed:not-idle", "the agent never went idle, so /clear was not sent");
-        await sleep(o.landingPollMs ?? 500);
+      const settleMs = o.preClearSettleMs ?? PRE_CLEAR_SETTLE_MS;
+      let rows = -1;
+      let stableSince = 0;
+      for (;;) {
+        if ((await deps.getStatus(agentId)) === "idle") {
+          const n = transcriptRowCount(await deps.readTranscript(agentId));
+          if (n !== rows) {
+            rows = n;
+            stableSince = now();
+          } else if (now() - stableSince >= settleMs) break;
+        } else {
+          rows = -1;
+        }
+        if (now() >= deadline) return fail("failed:not-idle", "the agent never went idle and settled, so /clear was not sent");
+        await sleep(rows === -1 ? o.landingPollMs ?? 500 : Math.min(PRE_CLEAR_SETTLE_POLL_MS, settleMs || PRE_CLEAR_SETTLE_POLL_MS));
       }
       p.phase = "clear";
       p.clearAt = now();
@@ -390,7 +459,9 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     writeJson(pendingDir, agentId, p);
     // Build the final seed only now (clear confirmed): nonce from the marker, held messages from the stash.
     const marker = hold?.read(agentId) ?? null;
-    const held = hold ? hold.readStash(agentId) : [];
+    let fromTimeline: HeldMessage[] = [];
+    if (marker && deps.readHeldFromTimeline) fromTimeline = await readTimeline(agentId, marker.epoch * 1000);
+    const held = hold ? mergeHeld(hold.readStash(agentId), fromTimeline, marker?.nonce) : [];
     let text = p.text;
     if (p.delta && p.deltaFile) {
       const seed = buildSeed({ handoff: p.handoff ?? null, delta: p.delta, deltaFile: p.deltaFile, capChars: o.capChars, nonce: marker?.nonce, held });
@@ -402,8 +473,42 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     }
     await deps.sendText(agentId, text);
     unlink(`${pendingDir}/${agentId}.json`);
-    hold?.clearAll(agentId);
+    if (hold) {
+      // Post-seed window: drop the marker FIRST (new prompts now pass the hook), then pick up anything the hook stashed
+      // after the seed was built, and send it as ONE follow-up. Only then is the stash deleted.
+      hold.release(agentId);
+      const included = new Set(held.map((m) => m.text));
+      const late = mergeHeld(hold.readStash(agentId), [], undefined).filter((m) => !included.has(m.text));
+      if (late.length > 0) {
+        try {
+          await deps.sendText(agentId, heldSection(late).trimStart());
+        } catch (e) {
+          logError(`${short} follow-up with ${late.length} late held message(s) NOT sent (${(e as Error).message}); they stay in ${hold.dir}/${agentId}.stash`);
+          return "seeded";
+        }
+      }
+      hold.clearAll(agentId);
+    }
     return "seeded";
+  }
+
+  /** Timeline recovery, bounded; any error or timeout falls back to the stash alone (logged). */
+  async function readTimeline(agentId: string, sinceMs: number): Promise<HeldMessage[]> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limitMs = o.timelineTimeoutMs ?? TIMELINE_READ_TIMEOUT_MS;
+    try {
+      return await Promise.race([
+        deps.readHeldFromTimeline!(agentId, sinceMs),
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`timed out after ${limitMs} ms`)), limitMs);
+        }),
+      ]);
+    } catch (e) {
+      logError(`${agentId.slice(0, 8)} timeline read for held messages failed (${(e as Error).message}); using the stash only`);
+      return [];
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   function writeDeltaFile(file: string, data: string) {
