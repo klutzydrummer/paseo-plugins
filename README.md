@@ -14,6 +14,16 @@ Plugins for [Paseo](https://paseo.sh).
 
 All of them run locally on the daemon host. None makes network requests of its own except agy rotator, which calls Google's token and quota endpoints for your saved accounts (Remote Browser's traffic is the browser you drive).
 
+## Offline development shell
+
+`shell.nix` pins Node 24 and builds each locked plugin's `node_modules` from its `package-lock.json`, so the checks run with no network:
+
+```sh
+nix-shell --run 'plugin-deps context-compact && cd context-compact && npx tsc --noEmit && npm test'
+```
+
+`plugin-deps <plugin>` links the plugin's `node_modules` to the prebuilt copy in the Nix store, and refuses if `package.json` or the lockfile changed since the shell was built. `PASEO_COMPILER_BUILD` defaults to the host's toolchain link for `tools/bundle-check.mjs`; set it yourself to use another Paseo install.
+
 ## License
 
 MIT
