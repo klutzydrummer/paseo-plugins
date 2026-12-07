@@ -9,6 +9,7 @@ import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
 import { shouldClearFirst } from "./shared/hold";
 import { createTurnStore } from "./shared/turnrecord";
 import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUnansweredUserMessages } from "./shared/rotation";
+import { logFire } from "./shared/firelog";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -501,6 +502,7 @@ export default function contribute(server: PluginServerContext) {
 
       nudged.set(agent.id, verdict === "hard" ? 2 : 1);
       await paseo.agents.ref(agent.id).send(buildNudgeText(s, pct, verdict));
+      await logFire({ agentId: agent.id, sessionId: path.basename(file, ".jsonl"), title: (agent as { title?: unknown }).title, verdict });
       console.log(`[context-compact] ${agent.id.slice(0, 8)} at ${pct}% (${tokens} tokens): ${verdict} handoff nudge sent`);
     } catch (error) {
       console.error(`[context-compact] ${agent.id.slice(0, 8)} turn_ended failed:`, (error as Error)?.message ?? error);
