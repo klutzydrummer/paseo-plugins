@@ -145,19 +145,32 @@ export function takePending(pending: Pending, parent: string, s: SendGate): stri
 }
 
 /** reported.json holds { reported, pending }. An older file is a bare reported map. */
-export function encodeStore(reported: Reported, pending: Pending): string {
-  return JSON.stringify({ reported: trimReported(reported), pending: trimReported(pending) });
+/**
+ * A parent is at its limit when its last turn failed on the limit (only a completed turn or an archive clears that;
+ * a rotation or reset is followed by a seed or resume turn that completes) or its status says so.
+ */
+export function isParentLimited(limited: ReadonlySet<string>, parent: string, p: { status?: string | null; lastError?: unknown }): boolean {
+  return limited.has(parent) || parentAtLimit(p);
 }
-export function decodeStore(raw: string): { reported: Reported; pending: Pending } {
+
+export interface Store { reported: Reported; pending: Pending; limited: string[] }
+
+/** reported.json holds { reported, pending, limited }. An older file is a bare reported map or lacks fields. */
+export function encodeStore(reported: Reported, pending: Pending, limited: Iterable<string> = []): string {
+  return JSON.stringify({ reported: trimReported(reported), pending: trimReported(pending), limited: [...limited].slice(-500) });
+}
+export function decodeStore(raw: string): Store {
+  const empty = (): Store => ({ reported: {}, pending: {}, limited: [] });
   try {
     const o = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!o || typeof o !== "object") return { reported: {}, pending: {} };
+    if (!o || typeof o !== "object") return empty();
     const r = o.reported;
     if (r && typeof r === "object" && !Array.isArray(r)) {
-      return { reported: r as Reported, pending: (o.pending as Pending | undefined) ?? {} };
+      const l = Array.isArray(o.limited) ? o.limited.filter((x): x is string => typeof x === "string") : [];
+      return { reported: r as Reported, pending: (o.pending as Pending | undefined) ?? {}, limited: l };
     }
-    return { reported: o as Reported, pending: {} };
-  } catch { return { reported: {}, pending: {} }; }
+    return { reported: o as Reported, pending: {}, limited: [] };
+  } catch { return empty(); }
 }
 
 /**

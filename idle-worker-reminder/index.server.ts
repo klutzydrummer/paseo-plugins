@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import {
   CLOSE_DEBOUNCE_MS, DEFAULT_DELAY_MS, POLL_MS, STARTUP_GRACE_MS, childErrorText, classifyError, clearOnSuccess,
-  decodeStore, deliverOrQueue, encodeStore, failedKey, incidentKey, isNormalFinish, isWorker, parentAtLimit, parentOf,
+  decodeStore, deliverOrQueue, encodeStore, failedKey, incidentKey, isNormalFinish, isParentLimited, isWorker, parentOf,
   parentToAlert, parseDelay, reminderText, seedOnFirstPass, shouldNudge, takePending,
-  type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported,
+  type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported, type Store,
 } from "./shared/decision";
 
 // idle-worker-reminder: WARN ONLY. Never archives. After a worker's turn ends and nothing happens for the delay,
@@ -24,13 +24,13 @@ type PaseoApi = Parameters<HookHandler>[1]["paseo"];
 
 const REPORTED_FILE = path.join(path.dirname(DELAY_FILE), "reported.json");
 
-function loadStore(): { reported: Reported; pending: Pending } {
-  try { return decodeStore(fs.readFileSync(REPORTED_FILE, "utf8")); } catch { return { reported: {}, pending: {} }; }
+function loadStore(): Store {
+  try { return decodeStore(fs.readFileSync(REPORTED_FILE, "utf8")); } catch { return { reported: {}, pending: {}, limited: [] }; }
 }
-function saveStore(r: Reported, p: Pending) {
+function saveStore(r: Reported, p: Pending, l: Set<string>) {
   try {
     fs.mkdirSync(path.dirname(REPORTED_FILE), { recursive: true });
-    fs.writeFileSync(REPORTED_FILE, encodeStore(r, p));
+    fs.writeFileSync(REPORTED_FILE, encodeStore(r, p, l));
   } catch (e) { console.error("[idle-worker-reminder] save reported failed:", (e as Error)?.message ?? e); }
 }
 
@@ -85,10 +85,12 @@ export default function contribute(server: PluginServerContext) {
 
   // ---- child error / unexpected exit alert: ONE nudge to the parent per incident (see shared/decision.ts) ----
   const startedAt = Date.now();
-  const { reported, pending } = loadStore();
-  const saveReported = (r: Reported) => saveStore(r, pending);
+  const store = loadStore();
+  const { reported, pending } = store;
+  // Agents whose last turn failed on an account limit. Only a completed turn or an archive clears an entry.
+  const limited = new Set<string>(store.limited);
+  const saveReported = (r: Reported) => saveStore(r, pending, limited);
   const lastSentAt = new Map<string, number>(); // parent -> last child-error send (backstop rate cap)
-  const limited = new Set<string>(); // agents whose last turn failed on an account limit (from turn.after)
   const states = new Map<string, ChildState>();
   const archived = new Set<string>();
   const closeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -118,7 +120,7 @@ export default function contribute(server: PluginServerContext) {
       try {
         const page = await paseo.agents.list();
         const p = page.entries.find((e: { agent: { id: string } }) => e.agent.id === parent)?.agent as unknown as { status?: string; lastError?: unknown } | undefined;
-        atLimit = p ? parentAtLimit(p) : false;
+        atLimit = p ? isParentLimited(limited, parent, p) : false;
       } catch { /* unknown: send */ }
     }
     const text = deliverOrQueue(pending, parent, full, { atLimit, lastSentAt: lastSentAt.get(parent), now: Date.now() });
@@ -151,8 +153,9 @@ export default function contribute(server: PluginServerContext) {
     st.running = false;
     st.last = outcome.kind;
     meta.set(agent.id, { title: agent.title, cwd: agent.cwd });
-    if (outcome.kind === "failed" && classifyError(outcome.error.message) === "limit") limited.add(agent.id);
-    else if (outcome.kind === "completed") limited.delete(agent.id);
+    if (outcome.kind === "failed" && classifyError(outcome.error.message) === "limit") {
+      if (!limited.has(agent.id)) { limited.add(agent.id); saveReported(reported); }
+    } else if (outcome.kind === "completed" && limited.delete(agent.id)) saveReported(reported);
     if (outcome.kind === "completed") { if (reported[agent.id] !== undefined) { clearOnSuccess(reported, agent.id); saveReported(reported); } return; }
     if (outcome.kind !== "failed") return;
     const parent = parentToAlert(agent, labels.get(agent.id));
@@ -162,6 +165,9 @@ export default function contribute(server: PluginServerContext) {
   const removeArchive2 = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     api = paseo;
     archived.add(agent.id);
+    const hadPending = pending[agent.id] !== undefined;
+    delete pending[agent.id];
+    if (limited.delete(agent.id) || hadPending) saveReported(reported);
     const t = closeTimers.get(agent.id);
     if (t) clearTimeout(t);
     closeTimers.delete(agent.id);
@@ -191,12 +197,12 @@ export default function contribute(server: PluginServerContext) {
     try {
       const page = await paseo.agents.list();
       let seeded = false;
-      // Deliver each queued notice once, after its parent is no longer at its limit (reset or rotation).
+      // Deliver each queued notice once, after the parent left its limit: a reset or rotation is followed by a
+      // seed or resume turn that completes. A status that merely is not error does not count.
       for (const parent of Object.keys(pending)) {
         const p = page.entries.find((e: { agent: { id: string } }) => e.agent.id === parent)?.agent as unknown as { status?: string; lastError?: unknown; archivedAt?: unknown } | undefined;
-        if (!p || p.archivedAt) { delete pending[parent]; saveReported(reported); continue; }
-        const atLimit = parentAtLimit(p);
-        if (!atLimit) limited.delete(parent); // status no longer says limit: a reset or rotation moved it on
+        if (!p || p.archivedAt) { delete pending[parent]; limited.delete(parent); saveReported(reported); continue; }
+        const atLimit = isParentLimited(limited, parent, p);
         const text = takePending(pending, parent, { atLimit, lastSentAt: lastSentAt.get(parent), now: Date.now() });
         if (text !== null) await sendNotice(paseo, parent, text, `child-error queued -> ${parent.slice(0, 8)} delivered`);
       }

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   PARENT_SEND_GAP_MS, classifyError, clearOnSuccess, decodeStore, deliverOrQueue, encodeStore, failedKey, incidentKey,
-  parentAtLimit, queueNotice, seedOnFirstPass, shouldNudge, takePending,
+  isParentLimited, parentAtLimit, queueNotice, seedOnFirstPass, shouldNudge, takePending,
   type ErrorCause, type Pending, type Reported,
 } from "../shared/decision.ts";
 
@@ -95,14 +95,14 @@ test("pending survives save/load; seedOnFirstPass leaves it alone; delivered onc
   const pending: Pending = {};
   deliverOrQueue(pending, "p", "notice", { atLimit: true, lastSentAt: undefined, now: 0 });
   const loaded = decodeStore(encodeStore(reported, pending));
-  assert.deepEqual(loaded, { reported, pending: { p: "notice" } });
+  assert.deepEqual(loaded, { reported, pending: { p: "notice" }, limited: [] });
   seedOnFirstPass(loaded.reported, "p", "error-status", true);
   assert.equal(loaded.pending.p, "notice");
   assert.equal(takePending(loaded.pending, "p", { atLimit: false, lastSentAt: undefined, now: 1 }), "notice");
   assert.equal(takePending(loaded.pending, "p", { atLimit: false, lastSentAt: undefined, now: 2 }), null);
   // older files held a bare reported map
-  assert.deepEqual(decodeStore(JSON.stringify({ c: "failed:t1" })), { reported: { c: "failed:t1" }, pending: {} });
-  assert.deepEqual(decodeStore("not json"), { reported: {}, pending: {} });
+  assert.deepEqual(decodeStore(JSON.stringify({ c: "failed:t1" })), { reported: { c: "failed:t1" }, pending: {}, limited: [] });
+  assert.deepEqual(decodeStore("not json"), { reported: {}, pending: {}, limited: [] });
 });
 
 test("loop simulation: 40 rounds of child-limit then parent-limit failures send at most one notice", () => {
@@ -127,4 +127,38 @@ test("loop simulation: 40 rounds of child-limit then parent-limit failures send 
     }
     assert.ok(sends <= 1, `parentLimitedFirst=${parentLimitedFirst}: ${sends} sends`);
   }
+});
+
+test("round 2: a parent whose last turn failed on the limit stays limited while idle; a completed turn frees it", () => {
+  const limited = new Set<string>();
+  const pending: Pending = {};
+  let sends = 0;
+  // parent turn.after: failed on the limit; Paseo leaves it idle, not error
+  limited.add("p");
+  const idle = { status: "idle", lastError: null };
+  const atLimit0 = isParentLimited(limited, "p", idle);
+  assert.ok(atLimit0);
+  assert.equal(deliverOrQueue(pending, "p", "notice", { atLimit: atLimit0, lastSentAt: undefined, now: 0 }), null);
+  // (a) polls while idle: still queued, nothing sent
+  for (let i = 1; i <= 5; i++) {
+    if (takePending(pending, "p", { atLimit: isParentLimited(limited, "p", idle), lastSentAt: undefined, now: i * 60_000 }) !== null) sends++;
+  }
+  assert.equal(sends, 0);
+  assert.equal(pending.p, "notice");
+  // (b) parent turn.after: completed (seed or resume turn after a rotation or reset) -> next poll delivers once
+  limited.delete("p");
+  for (let i = 6; i <= 8; i++) {
+    if (takePending(pending, "p", { atLimit: isParentLimited(limited, "p", idle), lastSentAt: undefined, now: i * 60_000 }) !== null) sends++;
+  }
+  assert.equal(sends, 1);
+  assert.equal(pending.p, undefined);
+  // status alone still counts as limited
+  assert.ok(isParentLimited(new Set(), "p", { status: "error", lastError: LIMIT }));
+});
+
+test("round 2: limited survives encode/decode; older files load with none", () => {
+  const s = decodeStore(encodeStore({}, { p: "n" }, new Set(["p", "q"])));
+  assert.deepEqual(s, { reported: {}, pending: { p: "n" }, limited: ["p", "q"] });
+  assert.deepEqual(decodeStore(JSON.stringify({ reported: {}, pending: {} })).limited, []);
+  assert.deepEqual(decodeStore(JSON.stringify({ reported: {}, limited: ["a", 3] })).limited, ["a"]);
 });
