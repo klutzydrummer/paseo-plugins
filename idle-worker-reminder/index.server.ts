@@ -78,7 +78,7 @@ export default function contribute(server: PluginServerContext) {
         });
       } catch (e) { console.error("[idle-worker-reminder] timeline append failed:", (e as Error)?.message ?? e); }
       try {
-        await paseo.agents.ref(parent).send(text);
+        await paseo.agents.ref(parent).send(text, { activeTurnBehavior: "queue" });
         console.log(`[idle-worker-reminder] ${id.slice(0, 8)} -> ${parent.slice(0, 8)}: ${text}`);
       } catch (e) { console.error("[idle-worker-reminder] send to parent failed:", (e as Error)?.message ?? e); }
     }, delay);
@@ -135,11 +135,12 @@ export default function contribute(server: PluginServerContext) {
     await sendNotice(paseo, parent, text, what);
   };
 
+  // Parent-bound sends use activeTurnBehavior "queue": the default steers a running turn and aborts its in-flight tool call.
   const sendNotice = async (paseo: PaseoApi, parent: string, text: string, what: string) => {
     lastSentAt.set(parent, Date.now());
     saveReported(reported);
     try {
-      await paseo.agents.ref(parent).send(text);
+      await paseo.agents.ref(parent).send(text, { activeTurnBehavior: "queue" });
       console.log(`[idle-worker-reminder] ${what}`);
     } catch (e) { console.error("[idle-worker-reminder] child-error send failed:", (e as Error)?.message ?? e); }
   };
@@ -242,7 +243,7 @@ export default function contribute(server: PluginServerContext) {
       const page = await paseo.agents.list();
       const sent = await relayPings({
         entries: page.entries, root: orchRoot, state: pingState,
-        send: (parent, text) => paseo.agents.ref(parent).send(text).then(() => undefined),
+        send: (parent, text) => paseo.agents.ref(parent).send(text, { activeTurnBehavior: "queue" }).then(() => undefined),
         log: (m) => console.log(`[idle-worker-reminder] ${m}`),
       });
       for (const id of sent) console.log(`[idle-worker-reminder] ping ${id.slice(0, 8)} relayed`);

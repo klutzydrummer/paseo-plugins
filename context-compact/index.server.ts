@@ -508,7 +508,7 @@ export default function contribute(server: PluginServerContext) {
       if (isNudgeEcho(lastPrompt?.text)) return;
 
       nudged.set(agent.id, verdict === "hard" ? 2 : 1);
-      await paseo.agents.ref(agent.id).send(buildNudgeText(s, pct, verdict));
+      await paseo.agents.ref(agent.id).send(buildNudgeText(s, pct, verdict), { activeTurnBehavior: "queue" });
       await logFire({ agentId: agent.id, sessionId: path.basename(file, ".jsonl"), title: (agent as { title?: unknown }).title, verdict });
       console.log(`[context-compact] ${agent.id.slice(0, 8)} at ${pct}% (${tokens} tokens): ${verdict} handoff nudge sent`);
     } catch (error) {
