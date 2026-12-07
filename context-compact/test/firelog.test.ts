@@ -40,13 +40,14 @@ const SESSION = "sess-1";
 // The plugin reads HOME/PASEO_HOME at import time, so every test shares one home (the transcript is rewritten per test).
 const home = fsReal.mkdtempSync(path.join(os.tmpdir(), "cc-fire-"));
 process.env.HOME = home;
-process.env.PASEO_HOME = path.join(home, ".paseo");
+const paseoHome = path.join(home, ".paseo");
+process.env.PASEO_HOME = paseoHome;
 process.env.XDG_STATE_HOME = path.join(home, "state");
 
 async function setup(tokens: number, firesLog: string) {
   process.env.FIRES_LOG = firesLog;
-  fsReal.mkdirSync(path.join(process.env.PASEO_HOME, "agents", "proj"), { recursive: true });
-  fsReal.writeFileSync(path.join(process.env.PASEO_HOME, "agents", "proj", `${ID}.json`), JSON.stringify({ persistence: { sessionId: SESSION } }));
+  fsReal.mkdirSync(path.join(paseoHome, "agents", "proj"), { recursive: true });
+  fsReal.writeFileSync(path.join(paseoHome, "agents", "proj", `${ID}.json`), JSON.stringify({ persistence: { sessionId: SESSION } }));
   fsReal.mkdirSync(path.join(home, ".claude", "projects", "p"), { recursive: true });
   fsReal.writeFileSync(
     path.join(home, ".claude", "projects", "p", `${SESSION}.jsonl`),
