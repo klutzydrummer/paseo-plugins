@@ -24,11 +24,62 @@ export interface DeltaResult {
 
 const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}… [+${s.length - n} chars cut]` : s);
 const CLEAR_MARKER = "<command-name>/clear</command-name>";
+/** A /clear row may carry a timestamp a little earlier than our own send clock; allow this much slack. */
+export const CLEAR_SLACK_MS = 1000;
+export const CLEAR_CONFIRM_TIMEOUT_MS = 20_000;
+export const CLEAR_CONFIRM_POLL_MS = 250;
+export const PRE_CLEAR_IDLE_TIMEOUT_MS = 120_000;
 
 function blockText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : "")).filter(Boolean).join("\n");
   return "";
+}
+
+/** True when the jsonl holds a /clear marker user row whose timestamp is >= sinceMs - CLEAR_SLACK_MS. */
+export function hasFreshClearMarker(jsonl: string | null, sinceMs: number): boolean {
+  if (!jsonl) return false;
+  for (const line of jsonl.split("\n")) {
+    if (!line || !line.includes("/clear")) continue;
+    let row: any;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row?.type !== "user" || row.isSidechain || !blockText(row.message?.content).includes(CLEAR_MARKER)) continue;
+    const ts = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : typeof row.timestamp === "number" ? row.timestamp : NaN;
+    if (Number.isFinite(ts) && ts >= sinceMs - CLEAR_SLACK_MS) return true;
+  }
+  return false;
+}
+
+export interface ConfirmClearDeps {
+  /** The transcript (a recent tail is enough). Re-read on every poll: the session id may change across /clear. */
+  readTail(agentId: string): Promise<string | null>;
+  getStatus(agentId: string): Promise<string | undefined>;
+  sleep?(ms: number): Promise<void>;
+  now?: () => number;
+}
+
+/** Plain-code confirmation: a fresh /clear marker row in the transcript AND the agent idle. No model call. */
+export function makeConfirmClear(d: ConfirmClearDeps, defaults: { timeoutMs?: number; pollMs?: number } = {}) {
+  const now = d.now ?? Date.now;
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  return async function confirmClear(agentId: string, sentAtMs: number, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<boolean> {
+    const timeoutMs = opts.timeoutMs ?? defaults.timeoutMs ?? CLEAR_CONFIRM_TIMEOUT_MS;
+    const pollMs = opts.pollMs ?? defaults.pollMs ?? CLEAR_CONFIRM_POLL_MS;
+    const deadline = now() + timeoutMs;
+    for (;;) {
+      try {
+        if (hasFreshClearMarker(await d.readTail(agentId), sentAtMs) && (await d.getStatus(agentId)) === "idle") return true;
+      } catch {
+        /* unreadable this poll: keep trying until the deadline */
+      }
+      if (now() >= deadline) return false;
+      await sleep(pollMs);
+    }
+  };
 }
 
 /**
@@ -122,7 +173,8 @@ export function buildSeed(i: SeedInput): SeedResult {
 export interface RotationDeps {
   sendClear(agentId: string): Promise<void>;
   sendText(agentId: string, text: string): Promise<void>;
-  waitIdle(agentId: string): Promise<void>;
+  /** Resolves true only when a /clear sent at `sentAtMs` is proven (fresh transcript marker row + agent idle). */
+  confirmClear(agentId: string, sentAtMs: number): Promise<boolean>;
   /** Fresh agent status ("idle" | "running" | "error" | ...), or undefined when unreadable. */
   getStatus(agentId: string): Promise<string | undefined>;
   /** Raw Claude session jsonl for the agent, or null. */
@@ -146,6 +198,10 @@ export interface RotationOptions {
   landingRetries?: number;
   landingBackoffMs?: number;
   capChars?: number;
+  /** Failure lines that must be seen (console.error); defaults to `log`. */
+  error?: (msg: string) => void;
+  /** Bound on waiting for a running agent to go idle before the /clear (default 120 s). */
+  preClearIdleTimeoutMs?: number;
 }
 
 export type RotationOutcome =
@@ -156,17 +212,22 @@ export type RotationOutcome =
   | "skip:loop-guard"
   | "skip:busy"
   | "skip:not-landed"
-  | "failed";
+  | "failed"
+  | "failed:clear-unconfirmed"
+  | "failed:not-idle";
 
 interface Pending {
   text: string;
   at: number;
   phase: "clear" | "seed";
+  /** When the /clear was last sent (ms). A seed is only sent once a marker newer than this is proven. */
+  clearAt?: number;
 }
 
 export function createRotation(deps: RotationDeps, o: RotationOptions) {
   const now = o.now ?? Date.now;
   const log = o.log ?? (() => {});
+  const logError = o.error ?? log;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const pendingDir = `${o.dir}/pending`;
   const handoffDir = `${o.dir}/handoff`;
@@ -220,15 +281,41 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     }
   }
 
-  async function deliver(agentId: string, p: Pending) {
-    if (p.phase === "clear") {
-      await deps.sendClear(agentId);
-      await deps.waitIdle(agentId);
-      p.phase = "seed";
-      writeJson(pendingDir, agentId, p);
+  /** Send /clear, prove it, and only then the seed. Never sends the seed on an unconfirmed clear (fails closed). */
+  async function deliver(agentId: string, p: Pending): Promise<"seeded" | "failed:clear-unconfirmed" | "failed:not-idle"> {
+    const short = agentId.slice(0, 8);
+    const fail = (outcome: "failed:clear-unconfirmed" | "failed:not-idle", why: string) => {
+      unlink(`${pendingDir}/${agentId}.json`);
+      logError(`${short} rotation seed NOT sent: ${why}; the agent is still on its old context (${outcome})`);
+      return outcome;
+    };
+    // A restart mid-sequence: a marker newer than the recorded send proves the clear already happened.
+    let confirmed = false;
+    if (p.clearAt !== undefined) {
+      try {
+        confirmed = hasFreshClearMarker(await deps.readTranscript(agentId), p.clearAt) && (await deps.getStatus(agentId)) === "idle";
+      } catch {
+        confirmed = false;
+      }
     }
+    if (!confirmed) {
+      // Never clear under a running turn: wait (bounded) for idle first.
+      const deadline = now() + (o.preClearIdleTimeoutMs ?? PRE_CLEAR_IDLE_TIMEOUT_MS);
+      while ((await deps.getStatus(agentId)) !== "idle") {
+        if (now() >= deadline) return fail("failed:not-idle", "the agent never went idle, so /clear was not sent");
+        await sleep(o.landingPollMs ?? 500);
+      }
+      p.phase = "clear";
+      p.clearAt = now();
+      writeJson(pendingDir, agentId, p);
+      await deps.sendClear(agentId);
+      if (!(await deps.confirmClear(agentId, p.clearAt))) return fail("failed:clear-unconfirmed", "/clear could not be confirmed");
+    }
+    p.phase = "seed";
+    writeJson(pendingDir, agentId, p);
     await deps.sendText(agentId, p.text);
     unlink(`${pendingDir}/${agentId}.json`);
+    return "seeded";
   }
 
   return {
@@ -275,8 +362,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
         if (!p || isInflight(id) || (await deps.getStatus(id)) === "running") continue;
         inflightSince.set(id, now());
         try {
-          await deliver(id, p);
-          done++;
+          if ((await deliver(id, p)) === "seeded") done++;
         } catch (e) {
           log(`resume of pending seed for ${id.slice(0, 8)} failed: ${(e as Error).message}`);
         } finally {
@@ -328,7 +414,8 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
         }
         const p: Pending = { text: seed.text, at: now(), phase: "clear" };
         writeJson(pendingDir, agentId, p); // before the /clear: a restart mid-sequence must not lose the seed
-        await deliver(agentId, p);
+        const outcome = await deliver(agentId, p);
+        if (outcome !== "seeded") return outcome;
         log(`${agentId.slice(0, 8)} rotation seed sent (${seed.text.length} chars${seed.fullDelta !== undefined ? ", delta in file" : ""})`);
         return "seeded";
       } catch (e) {

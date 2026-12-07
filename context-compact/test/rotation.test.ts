@@ -26,7 +26,7 @@ function harness(opts: { status?: () => string | undefined; jsonl?: string | nul
   const log: string[] = [];
   const rot = createRotation({
     sendClear: async (id) => void log.push(`clear:${id}`),
-    waitIdle: async (id) => void log.push(`idle:${id}`),
+    confirmClear: async (id) => (log.push(`confirm:${id}`), true),
     sendText: async (id, t) => void log.push(`text:${id}:${t}`),
     getStatus: async () => (opts.status ? opts.status() : "idle"),
     readTranscript: async () => (opts.jsonl === undefined ? "" : opts.jsonl),
@@ -96,7 +96,7 @@ test("clear before seed; seed carries stowed handoff + delta", async () => {
   rot.recordHandoff(ID, "HANDOFF-PTR");
   assert.equal(await rot.onReloaded(ID, { provider: "claude", enabled: true }), "seeded");
   assert.equal(log[0], `clear:${ID}`);
-  assert.equal(log[1], `idle:${ID}`);
+  assert.equal(log[1], `confirm:${ID}`);
   assert.ok(log[2].startsWith(`text:${ID}:`) && log[2].includes("HANDOFF-PTR") && log[2].includes("work item"));
   assert.equal(log.length, 3);
 });
@@ -137,7 +137,7 @@ test("not landed: retries with backoff, then seeds once the agent lands", async 
   const { fs, log } = harness();
   // 120 s landing timeout + 30 s backoff pass before the status turns idle (the fake sleep advances the clock)
   const rot = createRotation({
-    sendClear: async (id) => void log.push(`clear:${id}`), waitIdle: async () => {},
+    sendClear: async (id) => void log.push(`clear:${id}`), confirmClear: async () => true,
     sendText: async (id) => void log.push(`text:${id}`),
     getStatus: async () => (fs.t.now - 1_000_000 > 150_000 ? "idle" : "error"),
     readTranscript: async () => "",
@@ -157,7 +157,7 @@ test("not landed: gives up after the bounded retries and releases inflight", asy
 test("inflight expires: a hung attempt does not wedge the agent forever", async () => {
   const { fs, log } = harness();
   const rot = createRotation({
-    sendClear: async (id) => void log.push(`clear:${id}`), waitIdle: async () => {},
+    sendClear: async (id) => void log.push(`clear:${id}`), confirmClear: async () => true,
     sendText: async (id) => void log.push(`text:${id}`),
     getStatus: async (id) => (log.includes("hung") ? "idle" : (log.push("hung"), await new Promise<never>(() => {}))),
     readTranscript: async () => "",
@@ -187,7 +187,7 @@ test("pending seed persisted before /clear; removed after delivery", async () =>
   let seenBeforeClear = false;
   const rot = createRotation({
     sendClear: async () => { seenBeforeClear = fs.files.has(`/s/pending/${ID}.json`); },
-    waitIdle: async () => {},
+    confirmClear: async () => true,
     sendText: async () => {},
     getStatus: async () => "idle",
     readTranscript: async () => "",
@@ -197,10 +197,10 @@ test("pending seed persisted before /clear; removed after delivery", async () =>
   assert.equal(fs.files.has(`/s/pending/${ID}.json`), false);
 });
 
-test("restart mid-sequence: pending seed re-delivered by a fresh instance; phase 'seed' skips the /clear", async () => {
+test("restart mid-sequence: seed phase without a fresh marker clears again and confirms before seeding", async () => {
   const fs = memFs();
   const crash = createRotation({
-    sendClear: async () => {}, waitIdle: async () => {},
+    sendClear: async () => {}, confirmClear: async () => true,
     sendText: async () => { throw new Error("daemon died"); },
     getStatus: async () => "idle", readTranscript: async () => "",
   }, { dir: "/s", fs, now: () => fs.t.now });
@@ -209,13 +209,13 @@ test("restart mid-sequence: pending seed re-delivered by a fresh instance; phase
 
   const log: string[] = [];
   const fresh = createRotation({
-    sendClear: async () => void log.push("clear"), waitIdle: async () => void log.push("idle"),
+    sendClear: async () => void log.push("clear"), confirmClear: async () => (log.push("confirm"), true),
     sendText: async (_id, t) => void log.push(`text:${t.slice(0, 25)}`),
     getStatus: async () => "idle", readTranscript: async () => "",
   }, { dir: "/s", fs, now: () => fs.t.now });
   assert.equal(fresh.load(), 1);
   assert.equal(await fresh.resumePending(), 1);
-  assert.deepEqual(log, ["text:[context-compact rotation"]);
+  assert.deepEqual(log, ["clear", "confirm", "text:[context-compact rotation"]);
   assert.equal(fs.files.has(`/s/pending/${ID}.json`), false);
 });
 
@@ -226,7 +226,7 @@ test("persistence: last handoff survives a new instance; stale pending, handoff 
   fs.files.set(`/s/delta/old.md`, { data: "d", mtime: 0 });
   fs.t.now += DELTA_MAX_AGE_MS + 1;
   fs.files.set(`/s/delta/new.md`, { data: "d", mtime: fs.t.now });
-  const again = createRotation({ sendClear: async () => {}, waitIdle: async () => {}, sendText: async () => {}, getStatus: async () => "idle", readTranscript: async () => null }, { dir: "/s", fs, now: () => fs.t.now });
+  const again = createRotation({ sendClear: async () => {}, confirmClear: async () => true, sendText: async () => {}, getStatus: async () => "idle", readTranscript: async () => null }, { dir: "/s", fs, now: () => fs.t.now });
   assert.equal(again.load(), 0);
   assert.equal(again.lastHandoff(ID), "ptr");
   assert.equal(fs.files.has("/s/delta/old.md"), false);

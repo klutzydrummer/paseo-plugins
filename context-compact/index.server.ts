@@ -6,7 +6,7 @@ import path from "node:path";
 import fsNode from "node:fs";
 import { createLabelStore } from "./shared/labels";
 import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
-import { createRotation } from "./shared/rotation";
+import { createRotation, makeConfirmClear } from "./shared/rotation";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -125,6 +125,22 @@ async function readTranscript(agentId: string): Promise<string | null> {
   }
 }
 
+/** Last ~1 MB of the session transcript (a fresh /clear marker is at the tail). Path re-resolved on every call. */
+async function readTranscriptTail(agentId: string): Promise<string | null> {
+  const file = await transcriptFor(agentId);
+  if (!file) return null;
+  const fh = await fs.open(file, "r");
+  try {
+    const { size } = await fh.stat();
+    const start = Math.max(0, size - 1024 * 1024);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    return buf.toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
 const IDLE_POLL_MS = 500;
 const IDLE_SETTLE_MS = 1000;
 const IDLE_TIMEOUT_MS = 60_000;
@@ -183,17 +199,22 @@ export default function contribute(server: PluginServerContext) {
     console.error("[context-compact] loading stowed notes failed:", (error as Error)?.message ?? error);
   }
   // Rotation seed: see shared/rotation.ts. `sdk` is set by the first hook that carries a `paseo`.
+  const rotationStatus = async (id: string) => {
+    const ref = sdk.agents.ref(id);
+    await ref.refresh();
+    return ref.status as string | undefined;
+  };
+  // confirmClear(agentId, sentAtMs, {timeoutMs = 20000, pollMs = 250}): plain code, no model call. Success iff the
+  // transcript has a /clear marker row stamped >= sentAtMs - 1 s AND the agent is idle.
+  const confirmClear = makeConfirmClear({ readTail: readTranscriptTail, getStatus: rotationStatus });
   const rotation = createRotation({
     sendClear: (id) => sdk.agents.ref(id).send("/clear"),
-    waitIdle: (id) => waitIdle(sdk, id),
+    confirmClear: (id, sentAtMs) => confirmClear(id, sentAtMs),
     sendText: (id, text) => sdk.agents.ref(id).send(text),
-    getStatus: async (id) => {
-      const ref = sdk.agents.ref(id);
-      await ref.refresh();
-      return ref.status;
-    },
+    getStatus: rotationStatus,
     readTranscript,
   }, {
+    error: (m) => console.error(`[context-compact] ${m}`),
     dir: ROTATION_DIR,
     fs: fsNode,
     log: (m) => console.log(`[context-compact] ${m}`),
