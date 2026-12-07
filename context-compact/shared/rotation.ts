@@ -39,7 +39,8 @@ export const PRE_CLEAR_SETTLE_POLL_MS = 250;
 /** Bound on the Paseo timeline read for held-message recovery; on timeout the stash alone is used. */
 export const TIMELINE_READ_TIMEOUT_MS = 5000;
 export const ENVELOPE_NOTE =
-  "A trailing <paseo-message .../> tag is Paseo's envelope for this message, not a separate message. " +
+  "A trailing <paseo-message .../> tag is only Paseo's metadata for this whole message: it has no text of its own and is not a separate or empty message. " +
+  "Any user messages for you are the lines under \"Messages received while the context was refreshed\" (when that section is present). " +
   "If the text of a message received while the context was refreshed is repeated after that section, it is the same message: answer it once.";
 /** First line of every seed we send ("[context-compact seed <nonce>]"); delta rows that start with it are earlier seeds. */
 export const SEED_HEADER = "[context-compact seed ";

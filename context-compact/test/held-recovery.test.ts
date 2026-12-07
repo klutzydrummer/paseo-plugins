@@ -89,7 +89,7 @@ test("buildDelta strips the envelope from user rows, drops a tag-only row, leave
 test("seed head carries the envelope note", () => {
   const s = buildSeed({ handoff: null, delta: { text: "", rows: 0, markerFound: true }, deltaFile: "/d.md", nonce: NONCE });
   assert.ok(s.text.includes(ENVELOPE_NOTE));
-  assert.ok(ENVELOPE_NOTE.startsWith("A trailing <paseo-message .../> tag is Paseo's envelope for this message, not a separate message."));
+  assert.ok(ENVELOPE_NOTE.startsWith("A trailing <paseo-message .../> tag is only Paseo's metadata for this whole message: it has no text of its own and is not a separate or empty message."));
   assert.ok(s.text.indexOf(ENVELOPE_NOTE) < s.text.indexOf("Transcript delta"));
 });
 

@@ -153,7 +153,7 @@ test("seed: nonce first line, held messages last, sender + text", () => {
   assert.ok(s.text.startsWith("[context-compact seed abc123]\n"));
   const tail = "Messages received while the context was refreshed:\n[from agent-x] please continue\n[from user] and report";
   assert.ok(s.text.endsWith(tail));
-  assert.ok(s.text.indexOf("[user] work") < s.text.indexOf("Messages received"));
+  assert.ok(s.text.indexOf("[user] work") < s.text.indexOf("\nMessages received while the context was refreshed:"));
 });
 
 test("seed over cap: the delta shrinks to a file first, held messages stay in the seed, total within cap", () => {
