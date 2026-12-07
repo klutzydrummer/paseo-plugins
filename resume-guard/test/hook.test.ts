@@ -28,6 +28,7 @@ function harness(over: {
   stateFile?: string;
   holdDir?: string;
   agentId?: string;
+  provider?: string;
 } = {}) {
   const hooks = new Map<string, (payload: any, context: any) => Promise<any>>();
   let removed = false;
@@ -61,7 +62,7 @@ function harness(over: {
   const holdDir = over.holdDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "rg-hold-"));
   const off = contribute(server as never, stateFile, over.evidenceTimeoutMs, holdDir);
   const hook = hooks.get("agent.open.before")!;
-  const run = () => hook({ request: { agentId: over.agentId ?? "agent-abc123", reason: over.reason } }, { paseo });
+  const run = () => hook({ request: { agentId: over.agentId ?? "agent-abc123", reason: over.reason, provider: over.provider } }, { paseo });
   return { run, hook, off: () => off(), assertRemoved: () => assert.equal(removed, true) };
 }
 
@@ -356,4 +357,20 @@ test("always-clear: below the threshold and other reasons are unchanged", async 
 test("always-clear: the limit-evidence allow stays a fallback for errored refreshes only", async () => {
   assert.equal(await rotating({ holdDir: holdDirWith() }).run(), undefined);
   await assert.rejects(rotating({ status: "idle", holdDir: holdDirWith() }).run(), (e: Error) => e.message === REFUSAL);
+});
+
+test("non-claude provider (antigravity) is never blocked or refused, even errored and over threshold", async () => {
+  for (const reason of ["resume", "refresh", "create"]) {
+    for (const status of ["error", "idle", "running"]) {
+      const h = harness({ provider: "antigravity", reason, status, lastUsage: { contextWindowUsedTokens: 60_000 } });
+      assert.equal(await h.run(), undefined);
+    }
+  }
+  const unreadable = harness({ provider: "antigravity", reason: "resume", refreshError: true });
+  assert.equal(await unreadable.run(), undefined);
+});
+
+test("claude provider still blocks error + 60000", async () => {
+  const h = harness({ provider: "claude", reason: "resume", status: "error", lastUsage: { contextWindowUsedTokens: 60_000 } });
+  await assert.rejects(h.run(), (e: Error) => e.message === REFUSAL);
 });

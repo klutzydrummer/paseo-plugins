@@ -184,6 +184,12 @@ export default function contribute(
   }
 
   const off = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    // The guard (and context-compact's clear-first hold it mirrors) only exists for Claude Code sessions: any other
+    // provider (e.g. antigravity) is never armed, so refusing it here would block it forever.
+    if (typeof request.provider === "string" && request.provider !== "claude") {
+      console.log(`[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: allow (provider ${request.provider}, not claude)`);
+      return undefined;
+    }
     const threshold = await thresholdTokens();
     let snapshot: ResumeSnapshot;
     let ref: any;
