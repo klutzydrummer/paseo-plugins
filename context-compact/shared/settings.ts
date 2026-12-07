@@ -37,6 +37,12 @@ export const ContextCompactSettingsSchema = z.object({
    * plus a capped transcript delta (see README "Rotation seed"). Turn off to leave rotated agents alone.
    */
   rotationSeed: z.boolean().default(true),
+  /**
+   * Opening (refresh or resume) an agent whose status is "error" and whose context is above this many tokens arms the
+   * prompt hold and /clears it in place before it can take a turn on the full context. Keep it equal to resume-guard's
+   * thresholdTokens (default 30000): plugins cannot read each other's settings, so this is its own copy with the same default.
+   */
+  clearFirstThresholdTokens: z.number().int().min(1).max(2_000_000).default(30_000),
   /** Soft nudge text. {pct} {window} {compact} are substituted. */
   handoffPrompt: z
     .string()

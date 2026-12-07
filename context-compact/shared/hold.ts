@@ -36,6 +36,26 @@ export interface HeldMessage {
   text: string;
 }
 
+/**
+ * Does an open go into the clear-and-seed path (and so arm the hold first)? Claude, interactive, rotationSeed on,
+ * agent status "error", and either a "refresh" (ZeroSub's failover reload, any context size: the limit-rotation path)
+ * or a "resume" whose recorded context is above the threshold (the same lastUsage.contextWindowUsedTokens > threshold
+ * test resume-guard applies). Anything else is unchanged.
+ */
+export function shouldClearFirst(i: {
+  rotationSeed: boolean;
+  provider: string;
+  purpose: string;
+  reason: string;
+  status: string | undefined;
+  contextTokens: number | undefined;
+  thresholdTokens: number;
+}): boolean {
+  if (!i.rotationSeed || i.provider !== "claude" || i.purpose !== "interactive" || i.status !== "error") return false;
+  if (i.reason === "refresh") return true;
+  return i.reason === "resume" && typeof i.contextTokens === "number" && i.contextTokens > i.thresholdTokens;
+}
+
 export const newNonce = () => randomBytes(16).toString("hex");
 
 export function createHold(fs: HoldFs, dir: string, now: () => number, makeNonce: () => string = newNonce) {

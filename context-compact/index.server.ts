@@ -6,7 +6,8 @@ import path from "node:path";
 import fsNode from "node:fs";
 import { createLabelStore } from "./shared/labels";
 import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
-import { createRotation, makeConfirmClear } from "./shared/rotation";
+import { shouldClearFirst } from "./shared/hold";
+import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker } from "./shared/rotation";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
 import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
 
@@ -38,6 +39,12 @@ const STOW_DIR = path.join(process.env.XDG_STATE_HOME || path.join(HOME, ".local
 
 const ROTATION_DIR = path.join(process.env.XDG_STATE_HOME || path.join(HOME, ".local", "state"), "paseo-plugins", "context-compact", "rotation");
 const TRANSCRIPT_MAX_BYTES = 50 * 1024 * 1024;
+const PLUGIN_STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(HOME, ".local", "state"), "paseo-plugins", "context-compact");
+// Prompt hold (markers, stash, retry requests) shared with the managed UserPromptSubmit hook, and the flag file that
+// tells resume-guard "clear-first is armed" ({pid, at}, refreshed on every poll).
+const HOLD_DIR = path.join(PLUGIN_STATE_DIR, "hold");
+const CLEAR_FIRST_FLAG = path.join(PLUGIN_STATE_DIR, "clear-first.json");
+const HOLD_POLL_MS = 5000;
 
 async function listFiles(dir: string): Promise<string[]> {
   try {
@@ -60,16 +67,59 @@ async function transcriptFor(agentId: string): Promise<string | null> {
     if (!sid) return null;
     for (const dir of await listFiles(CLAUDE_PROJECTS)) {
       const f = path.join(dir, `${sid}.jsonl`);
+      let own: { mtimeMs: number };
       try {
-        await fs.stat(f);
-        return f;
+        own = await fs.stat(f);
       } catch {
-        /* next */
+        continue;
       }
+      return (await newestSessionIn(dir, sid, own.mtimeMs, agentId)) ?? f;
     }
     return null;
   }
   return null;
+}
+
+/** /clear can start a NEW session file (its first user row is the /clear marker) while the agent record still names
+ *  the old id. Look in the same project dir for a newer file that starts with a /clear marker and that no other agent
+ *  record claims; the newest such file is the agent's current session. Cheap: only files newer than the recorded one
+ *  are opened, and only their first 8 KB is read. */
+async function newestSessionIn(dir: string, sid: string, ownMtimeMs: number, agentId: string): Promise<string | null> {
+  const cands: { id: string; mtimeMs: number; startsWithClear: boolean }[] = [{ id: sid, mtimeMs: ownMtimeMs, startsWithClear: false }];
+  for (const f of await listFiles(dir)) {
+    if (!f.endsWith(".jsonl")) continue;
+    const id = path.basename(f, ".jsonl");
+    if (id === sid) continue;
+    try {
+      const st = await fs.stat(f);
+      if (st.mtimeMs <= ownMtimeMs) continue;
+      const fh = await fs.open(f, "r");
+      try {
+        const buf = Buffer.alloc(8192);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+        cands.push({ id, mtimeMs: st.mtimeMs, startsWithClear: startsWithClearMarker(buf.toString("utf8", 0, bytesRead)) });
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      /* unreadable: ignore */
+    }
+  }
+  if (cands.length === 1) return null;
+  const claimed = new Set<string>();
+  for (const projectDir of await listFiles(AGENTS_DIR)) {
+    for (const n of await listFiles(projectDir)) {
+      if (!n.endsWith(".json") || path.basename(n, ".json") === agentId) continue;
+      try {
+        const p = JSON.parse(await fs.readFile(n, "utf8"))?.persistence ?? {};
+        for (const v of [p.sessionId, p.nativeHandle]) if (typeof v === "string") claimed.add(v);
+      } catch {
+        /* skip */
+      }
+    }
+  }
+  const pick = pickSessionFile(sid, cands, claimed);
+  return pick && pick !== sid ? path.join(dir, `${pick}.jsonl`) : null;
 }
 
 /** Context tokens of the last API call in the transcript tail (input + cache read + cache write), or null. */
@@ -216,9 +266,51 @@ export default function contribute(server: PluginServerContext) {
   }, {
     error: (m) => console.error(`[context-compact] ${m}`),
     dir: ROTATION_DIR,
+    holdDir: HOLD_DIR,
     fs: fsNode,
     log: (m) => console.log(`[context-compact] ${m}`),
   });
+  // Flag file for resume-guard + retry watcher. The poll is the backstop for fs.watch.
+  function writeFlag() {
+    try {
+      fsNode.mkdirSync(PLUGIN_STATE_DIR, { recursive: true, mode: 0o700 });
+      const tmp = `${CLEAR_FIRST_FLAG}.tmp.${process.pid}`;
+      fsNode.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: Date.now() }), { mode: 0o600 });
+      fsNode.renameSync(tmp, CLEAR_FIRST_FLAG);
+    } catch (error) {
+      console.error("[context-compact] writing the clear-first flag failed:", (error as Error)?.message ?? error);
+    }
+  }
+  async function holdPoll() {
+    writeFlag();
+    try {
+      rotation.sweepStale();
+      if (!sdk) return; // no hook has carried a `paseo` yet: nothing can run; the request stays for the next poll
+      const s = await current();
+      for (const id of rotation.retryRequests()) {
+        const out = await rotation.retry(id, { provider: "claude", enabled: !!s?.rotationSeed });
+        rotation.removeRetry(id); // consumed or rejected; the hook writes a new one on the next held prompt
+        console.log(`[context-compact] ${id.slice(0, 8)} retry request: ${out}`);
+      }
+    } catch (error) {
+      console.error("[context-compact] hold poll failed:", (error as Error)?.message ?? error);
+    }
+  }
+  writeFlag();
+  const holdTimer = setInterval(() => void holdPoll(), HOLD_POLL_MS);
+  holdTimer.unref?.();
+  let holdWatcher: fsNode.FSWatcher | null = null;
+  try {
+    fsNode.mkdirSync(HOLD_DIR, { recursive: true, mode: 0o700 });
+    holdWatcher = fsNode.watch(HOLD_DIR, { persistent: false }, (_evt, name) => {
+      if (typeof name === "string" && name.endsWith(".retry")) void holdPoll();
+    });
+    holdWatcher.on("error", () => {
+      /* the 5 s poll still runs */
+    });
+  } catch {
+    /* no watcher: the poll covers it */
+  }
   try {
     const n = rotation.load();
     if (n > 0) console.log(`[context-compact] ${n} rotation seed(s) pending from ${ROTATION_DIR}; resuming on the first hook`);
@@ -254,11 +346,28 @@ export default function contribute(server: PluginServerContext) {
     // Landing detection (no agent.open.after exists): a "refresh" open of an agent whose status is "error" is the
     // ZeroSub failover reload (the same discriminator resume-guard uses). The sequence runs detached and polls until the
     // agent is idle again, so this hook returns at once and never awaits a write to the opening agent.
-    if (s?.rotationSeed && request.reason === "refresh" && request.purpose === "interactive") {
+    if (s?.rotationSeed && (request.reason === "refresh" || request.reason === "resume") && request.purpose === "interactive") {
       try {
         const ref = paseo.agents.ref(request.agentId);
         await ref.refresh();
-        if (ref.status === "error") {
+        if (
+          shouldClearFirst({
+            rotationSeed: s.rotationSeed,
+            provider: request.provider,
+            purpose: request.purpose,
+            reason: request.reason,
+            status: ref.status,
+            contextTokens: ref.lastUsage?.contextWindowUsedTokens,
+            thresholdTokens: s.clearFirstThresholdTokens,
+          })
+        ) {
+          // Arm the prompt hold BEFORE returning (the session launches after this hook): any prompt that reaches the
+          // agent from now on is stashed by the managed hook until the clear is confirmed and the seed is sent.
+          try {
+            rotation.arm(request.agentId);
+          } catch (error) {
+            console.error(`[context-compact] ${request.agentId.slice(0, 8)} could not arm the prompt hold:`, (error as Error)?.message ?? error);
+          }
           rotation
             .onReloaded(request.agentId, { provider: request.provider, enabled: true })
             .then((o) => console.log(`[context-compact] ${request.agentId.slice(0, 8)} rotation seed: ${o}`))
@@ -275,6 +384,15 @@ export default function contribute(server: PluginServerContext) {
 
   // A closed agent's labels are re-recorded by agent.open.before on resume, so dropping them here cannot lose data.
   const removeClose = server.on("agent.closed", async ({ agent }) => labelStore.forget(agent.id));
+
+  // agent.archive.after: the hold marker, stash and retry request of an archived agent go.
+  const removeArchive = server.on("agent.archived", ({ agent }) => {
+    try {
+      rotation.forget(agent.id);
+    } catch (error) {
+      console.error("[context-compact] archive cleanup failed:", (error as Error)?.message ?? error);
+    }
+  });
 
   const removeOpen = server.before("agent.session_open", async ({ request }) => {
     const s = await current();
@@ -345,5 +463,8 @@ export default function contribute(server: PluginServerContext) {
     removeTools();
     removeTurn();
     removeClose();
+    removeArchive();
+    clearInterval(holdTimer);
+    holdWatcher?.close();
   };
 }
