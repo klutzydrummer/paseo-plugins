@@ -64,15 +64,100 @@ export function incidentKey(kind: IncidentKind, turnId: string | null): string {
   return `${kind}:${turnId ?? "-"}`;
 }
 
+/** CLI limit notices (copied from resume-guard/shared/decision.ts; plugins do not share code). */
+const LIMIT_NOTICE = /\byou['’]ve (?:hit|reached) your [^\n]{0,60}?limit\b|\busage limit has been reached\b/i;
+/** The process was killed (a ZeroSub rotation ends it with exit 143) or stopped without a reason. */
+const KILLED = /\bexit code 143\b|\bstopped unexpectedly\b/i;
+
+export type ErrorCause = "limit" | "killed" | "other";
+
+export function classifyError(msg: string | null | undefined): ErrorCause {
+  if (!msg) return "other";
+  if (LIMIT_NOTICE.test(msg)) return "limit";
+  if (KILLED.test(msg)) return "killed";
+  return "other";
+}
+
+/** Recorded key of a failed turn: a limit failure is one incident whatever its turnId; others key on the turn. */
+export function failedKey(turnId: string | null, cause: ErrorCause): string {
+  return cause === "limit" ? incidentKey("failed", "limit") : incidentKey("failed", turnId);
+}
+
 /**
- * One nudge per child per incident. A failed turn is a new incident when its turnId differs from the reported one.
+ * One nudge per child per incident. A failed turn is a new incident when its key differs from the reported one,
+ * except that an open limit record also absorbs later limit and killed failures (a child at its limit fails once
+ * per wake, each wake with a new turnId; a rotation then kills it with exit 143) until a completed turn clears it.
  * Closed / error-status reports never repeat while any incident is still recorded for the child.
  */
-export function shouldNudge(reported: Reported, id: string, kind: IncidentKind, turnId: string | null): boolean {
+export function shouldNudge(
+  reported: Reported, id: string, kind: IncidentKind, turnId: string | null, cause: ErrorCause = "other",
+): boolean {
   const prior = reported[id];
   if (prior === undefined) return true;
-  if (kind === "failed") return prior !== incidentKey(kind, turnId);
-  return false;
+  if (kind !== "failed") return false;
+  if (prior === failedKey(null, "limit") && cause !== "other") return false;
+  return prior !== failedKey(turnId, cause);
+}
+
+// ---- parent at its limit: queue instead of sending ----
+
+/** One queued notice per parent; lines merge, newest kept. */
+export type Pending = Record<string, string>;
+export const PENDING_MAX = 2000;
+export const PARENT_SEND_GAP_MS = 60_000;
+
+/** The parent cannot act on a notice: its status is error because of an account limit. */
+export function parentAtLimit(p: { status?: string | null; lastError?: unknown }): boolean {
+  if (String(p.status) !== "error") return false;
+  const e = p.lastError as { message?: string } | string | null | undefined;
+  return classifyError(typeof e === "string" ? e : e?.message ?? null) === "limit";
+}
+
+export function queueNotice(pending: Pending, parent: string, text: string, max = PENDING_MAX): void {
+  const lines = pending[parent] ? pending[parent]!.split("\n") : [];
+  if (!lines.includes(text)) lines.push(text);
+  while (lines.length > 1 && lines.join("\n").length > max) lines.shift();
+  pending[parent] = lines.join("\n").slice(-max);
+}
+
+export interface SendGate { atLimit: boolean; lastSentAt: number | undefined; now: number }
+const tooSoon = (s: SendGate) => s.lastSentAt !== undefined && s.now - s.lastSentAt < PARENT_SEND_GAP_MS;
+
+/**
+ * The text to send now, or null after queueing it: queued when the parent is at its limit or got a child-error send
+ * less than PARENT_SEND_GAP_MS ago. A notice already queued for the parent goes out with this one.
+ */
+export function deliverOrQueue(pending: Pending, parent: string, text: string, s: SendGate): string | null {
+  if (s.atLimit || tooSoon(s)) { queueNotice(pending, parent, text); return null; }
+  if (pending[parent] === undefined) return text;
+  queueNotice(pending, parent, text);
+  const merged = pending[parent]!;
+  delete pending[parent];
+  return merged;
+}
+
+/** Poll: hand back a parent's queued notice once (and drop it) when the parent is no longer at its limit. */
+export function takePending(pending: Pending, parent: string, s: SendGate): string | null {
+  const text = pending[parent];
+  if (text === undefined || s.atLimit || tooSoon(s)) return null;
+  delete pending[parent];
+  return text;
+}
+
+/** reported.json holds { reported, pending }. An older file is a bare reported map. */
+export function encodeStore(reported: Reported, pending: Pending): string {
+  return JSON.stringify({ reported: trimReported(reported), pending: trimReported(pending) });
+}
+export function decodeStore(raw: string): { reported: Reported; pending: Pending } {
+  try {
+    const o = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!o || typeof o !== "object") return { reported: {}, pending: {} };
+    const r = o.reported;
+    if (r && typeof r === "object" && !Array.isArray(r)) {
+      return { reported: r as Reported, pending: (o.pending as Pending | undefined) ?? {} };
+    }
+    return { reported: o as Reported, pending: {} };
+  } catch { return { reported: {}, pending: {} }; }
 }
 
 /**

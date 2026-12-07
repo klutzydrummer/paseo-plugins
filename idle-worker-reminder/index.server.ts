@@ -3,9 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  CLOSE_DEBOUNCE_MS, DEFAULT_DELAY_MS, POLL_MS, STARTUP_GRACE_MS, childErrorText, clearOnSuccess, incidentKey,
-  isNormalFinish, isWorker, parentOf, parentToAlert, parseDelay, reminderText, seedOnFirstPass, shouldNudge, trimReported,
-  type ChildState, type IncidentKind, type Labels, type Reported,
+  CLOSE_DEBOUNCE_MS, DEFAULT_DELAY_MS, POLL_MS, STARTUP_GRACE_MS, childErrorText, classifyError, clearOnSuccess,
+  decodeStore, deliverOrQueue, encodeStore, failedKey, incidentKey, isNormalFinish, isWorker, parentAtLimit, parentOf,
+  parentToAlert, parseDelay, reminderText, seedOnFirstPass, shouldNudge, takePending,
+  type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported,
 } from "./shared/decision";
 
 // idle-worker-reminder: WARN ONLY. Never archives. After a worker's turn ends and nothing happens for the delay,
@@ -23,13 +24,13 @@ type PaseoApi = Parameters<HookHandler>[1]["paseo"];
 
 const REPORTED_FILE = path.join(path.dirname(DELAY_FILE), "reported.json");
 
-function loadReported(): Reported {
-  try { return JSON.parse(fs.readFileSync(REPORTED_FILE, "utf8")) as Reported; } catch { return {}; }
+function loadStore(): { reported: Reported; pending: Pending } {
+  try { return decodeStore(fs.readFileSync(REPORTED_FILE, "utf8")); } catch { return { reported: {}, pending: {} }; }
 }
-function saveReported(r: Reported) {
+function saveStore(r: Reported, p: Pending) {
   try {
     fs.mkdirSync(path.dirname(REPORTED_FILE), { recursive: true });
-    fs.writeFileSync(REPORTED_FILE, JSON.stringify(trimReported(r)));
+    fs.writeFileSync(REPORTED_FILE, encodeStore(r, p));
   } catch (e) { console.error("[idle-worker-reminder] save reported failed:", (e as Error)?.message ?? e); }
 }
 
@@ -84,7 +85,10 @@ export default function contribute(server: PluginServerContext) {
 
   // ---- child error / unexpected exit alert: ONE nudge to the parent per incident (see shared/decision.ts) ----
   const startedAt = Date.now();
-  const reported = loadReported();
+  const { reported, pending } = loadStore();
+  const saveReported = (r: Reported) => saveStore(r, pending);
+  const lastSentAt = new Map<string, number>(); // parent -> last child-error send (backstop rate cap)
+  const limited = new Set<string>(); // agents whose last turn failed on an account limit (from turn.after)
   const states = new Map<string, ChildState>();
   const archived = new Set<string>();
   const closeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -100,15 +104,39 @@ export default function contribute(server: PluginServerContext) {
   const nudge = async (
     paseo: PaseoApi,
     id: string, parent: string, kind: IncidentKind, turnId: string | null, error?: string | null,
+    cause: ErrorCause = "other",
   ) => {
-    if (!shouldNudge(reported, id, kind, turnId)) return;
-    reported[id] = incidentKey(kind, turnId); // record first: concurrent hooks and the poller must not double-send
+    if (!shouldNudge(reported, id, kind, turnId, cause)) return;
+    // record first: concurrent hooks and the poller must not double-send
+    reported[id] = kind === "failed" ? failedKey(turnId, cause) : incidentKey(kind, turnId);
     saveReported(reported);
     const m = meta.get(id);
-    const text = childErrorText({ id, title: m?.title ?? null, kind, error, cwd: m?.cwd ?? null });
+    const full = childErrorText({ id, title: m?.title ?? null, kind, error, cwd: m?.cwd ?? null });
+    // A parent at its limit cannot act; a send would only fail its turn (and its finish notice can wake the child).
+    let atLimit = limited.has(parent);
+    if (!atLimit) {
+      try {
+        const page = await paseo.agents.list();
+        const p = page.entries.find((e: { agent: { id: string } }) => e.agent.id === parent)?.agent as unknown as { status?: string; lastError?: unknown } | undefined;
+        atLimit = p ? parentAtLimit(p) : false;
+      } catch { /* unknown: send */ }
+    }
+    const text = deliverOrQueue(pending, parent, full, { atLimit, lastSentAt: lastSentAt.get(parent), now: Date.now() });
+    const what = `child-error ${id.slice(0, 8)} -> ${parent.slice(0, 8)} (${kind})`;
+    if (text === null) {
+      saveReported(reported);
+      console.log(`[idle-worker-reminder] ${what} queued${atLimit ? ": parent at limit" : ""}`);
+      return;
+    }
+    await sendNotice(paseo, parent, text, what);
+  };
+
+  const sendNotice = async (paseo: PaseoApi, parent: string, text: string, what: string) => {
+    lastSentAt.set(parent, Date.now());
+    saveReported(reported);
     try {
       await paseo.agents.ref(parent).send(text);
-      console.log(`[idle-worker-reminder] child-error ${id.slice(0, 8)} -> ${parent.slice(0, 8)} (${kind})`);
+      console.log(`[idle-worker-reminder] ${what}`);
     } catch (e) { console.error("[idle-worker-reminder] child-error send failed:", (e as Error)?.message ?? e); }
   };
 
@@ -123,10 +151,13 @@ export default function contribute(server: PluginServerContext) {
     st.running = false;
     st.last = outcome.kind;
     meta.set(agent.id, { title: agent.title, cwd: agent.cwd });
+    if (outcome.kind === "failed" && classifyError(outcome.error.message) === "limit") limited.add(agent.id);
+    else if (outcome.kind === "completed") limited.delete(agent.id);
     if (outcome.kind === "completed") { if (reported[agent.id] !== undefined) { clearOnSuccess(reported, agent.id); saveReported(reported); } return; }
     if (outcome.kind !== "failed") return;
     const parent = parentToAlert(agent, labels.get(agent.id));
-    if (parent) await nudge(paseo, agent.id, parent, "failed", turnId, outcome.error.message);
+    const msg = outcome.error.message;
+    if (parent) await nudge(paseo, agent.id, parent, "failed", turnId, msg, classifyError(msg));
   });
   const removeArchive2 = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     api = paseo;
@@ -160,6 +191,15 @@ export default function contribute(server: PluginServerContext) {
     try {
       const page = await paseo.agents.list();
       let seeded = false;
+      // Deliver each queued notice once, after its parent is no longer at its limit (reset or rotation).
+      for (const parent of Object.keys(pending)) {
+        const p = page.entries.find((e: { agent: { id: string } }) => e.agent.id === parent)?.agent as unknown as { status?: string; lastError?: unknown; archivedAt?: unknown } | undefined;
+        if (!p || p.archivedAt) { delete pending[parent]; saveReported(reported); continue; }
+        const atLimit = parentAtLimit(p);
+        if (!atLimit) limited.delete(parent); // status no longer says limit: a reset or rotation moved it on
+        const text = takePending(pending, parent, { atLimit, lastSentAt: lastSentAt.get(parent), now: Date.now() });
+        if (text !== null) await sendNotice(paseo, parent, text, `child-error queued -> ${parent.slice(0, 8)} delivered`);
+      }
       for (const { agent } of page.entries) {
         if (agent.archivedAt || archived.has(agent.id)) continue;
         const a = agent as unknown as { parentAgentId?: string | null; background?: boolean; labels?: Labels; title?: string | null; cwd?: string | null; lastError?: unknown };
