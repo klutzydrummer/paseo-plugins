@@ -442,6 +442,29 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       logError(`${agentId.slice(0, 8)} could not mark the hold failed: ${(e as Error).message}`);
     }
   };
+  /**
+   * Attempts exhausted: never leave the agent deaf. Release the marker (new prompts pass the hook again) and hand the
+   * stashed prompts to the agent, in order, as ONE message on its current context. A failed send keeps the stash and
+   * the marker (the refresh stays failed, loudly logged).
+   */
+  async function failOpen(agentId: string): Promise<boolean> {
+    if (!hold) return false;
+    const m = hold.read(agentId);
+    if (!m || m.state !== "failed" || (m.attempts ?? 0) < (m.maxAttempts ?? HOLD_MAX_ATTEMPTS)) return false;
+    const short = agentId.slice(0, 8);
+    try {
+      const held = mergeHeld(hold.readStash(agentId), [], undefined);
+      if (held.length > 0) {
+        await deps.sendText(agentId, `[context-compact] The context refresh failed ${m.attempts} times (${m.reason ?? "unknown reason"}); your context was NOT refreshed.${heldSection(held)}`);
+      }
+      hold.clearAll(agentId);
+      logError(`${short} refresh exhausted its attempts (${m.reason ?? "?"}); hold released and ${held.length} held message(s) delivered on the old context`);
+      return true;
+    } catch (e) {
+      logError(`${short} fail-open delivery of held messages failed (${(e as Error).message}); the hold stays failed and the stash is kept`);
+      return false;
+    }
+  }
   const unlink = (f: string) => {
     try {
       o.fs.unlinkSync(f);
@@ -484,9 +507,10 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
   /** Send /clear, prove it, and only then the seed. Never sends the seed on an unconfirmed clear (fails closed). */
   async function deliver(agentId: string, p: Pending): Promise<"seeded" | "failed:clear-unconfirmed" | "failed:not-idle"> {
     const short = agentId.slice(0, 8);
-    const fail = (outcome: "failed:clear-unconfirmed" | "failed:not-idle", why: string) => {
+    const fail = async (outcome: "failed:clear-unconfirmed" | "failed:not-idle", why: string) => {
       unlink(`${pendingDir}/${agentId}.json`);
       holdFail(agentId, why);
+      await failOpen(agentId);
       logError(`${short} rotation seed NOT sent: ${why}; the agent is still on its old context (${outcome})`);
       return outcome;
     };
@@ -516,14 +540,14 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
         } else {
           rows = -1;
         }
-        if (now() >= deadline) return fail("failed:not-idle", "the agent never went idle and settled, so /clear was not sent");
+        if (now() >= deadline) return await fail("failed:not-idle", "the agent never went idle and settled, so /clear was not sent");
         await sleep(rows === -1 ? o.landingPollMs ?? 500 : Math.min(PRE_CLEAR_SETTLE_POLL_MS, settleMs || PRE_CLEAR_SETTLE_POLL_MS));
       }
       p.phase = "clear";
       p.clearAt = now();
       writeJson(pendingDir, agentId, p);
       await deps.sendClear(agentId);
-      if (!(await deps.confirmClear(agentId, p.clearAt))) return fail("failed:clear-unconfirmed", "/clear could not be confirmed");
+      if (!(await deps.confirmClear(agentId, p.clearAt))) return await fail("failed:clear-unconfirmed", "/clear could not be confirmed");
     }
     p.phase = "seed";
     writeJson(pendingDir, agentId, p);
@@ -614,6 +638,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
         log(`${agentId.slice(0, 8)} deferred rotation seed: ${out}`);
       } catch (e) {
         holdFail(agentId, `the deferred refresh hit an error: ${(e as Error).message}`);
+        await failOpen(agentId);
         logError(`${agentId.slice(0, 8)} deferred rotation seed crashed: ${(e as Error).message}`);
       }
     })();
@@ -648,13 +673,17 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       for (;;) {
         status = await deps.getStatus(agentId);
         if (status === "idle") break;
-        if (status === "running") {
-          holdFail(agentId, "the agent started a turn before the refresh could run");
-          return "skip:busy";
-        }
+        // "running" is waited out like "not landed": the turn is usually the hook-blocked prompt that triggered a retry
+        // and ends in ms. Only a turn that outlasts the whole bounded wait fails the attempt.
         if (now() >= deadline) {
           if (retriesLeft-- <= 0) {
+            if (status === "running") {
+              holdFail(agentId, "the agent kept running a turn, so the refresh could not run");
+              await failOpen(agentId);
+              return "skip:busy";
+            }
             holdFail(agentId, "the agent did not finish opening");
+            await failOpen(agentId);
             return "skip:not-landed";
           }
           log(`${agentId.slice(0, 8)} rotation seed: not landed, retrying in ${backoff} ms (${retriesLeft} left)`);
@@ -688,6 +717,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       return "seeded";
     } catch (e) {
       holdFail(agentId, `the refresh hit an error: ${(e as Error).message}`);
+      await failOpen(agentId);
       log(`${agentId.slice(0, 8)} rotation seed failed: ${(e as Error).message}`);
       return "failed";
     } finally {
@@ -792,6 +822,16 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
           hold.fail(id, "refresh did not finish within 10 minutes", false);
           out.push(id);
         }
+      }
+      return out;
+    },
+    /** Poll step: failed markers whose attempts are used up (never retried again) release the hold and deliver the stash. */
+    async failOpenExhausted(): Promise<string[]> {
+      const out: string[] = [];
+      if (!hold) return out;
+      for (const id of hold.markerIds()) {
+        if (isInflight(id) || deferGen.has(id)) continue;
+        if (await failOpen(id)) out.push(id);
       }
       return out;
     },

@@ -265,11 +265,12 @@ test("retry bounds: failed only, none in flight, >= 60 s apart, attempts < max; 
   assert.equal(await x.rot.retry(ID, claude), "started");
   await settle();
   await settle();
-  assert.equal(x.marker().attempts, 3);
+  // attempt 3 exhausts the attempts: fail open (hold released, stash delivered on the old context)
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false);
+  assert.equal(x.w.sent.length, 1);
+  assert.ok(x.w.sent[0].endsWith("[from u] keep"));
   x.fs.t.now += HOLD_MIN_RETRY_GAP_MS + 1;
-  assert.equal(await x.rot.retry(ID, claude), "rejected:attempts-used");
-  assert.equal(x.w.sent.length, 0);
-  assert.equal(x.fs.files.has(`${H}/${ID}.stash`), true);
+  assert.equal(await x.rot.retry(ID, claude), "rejected:no-marker");
   // reopen resets attempts, then a working retry delivers
   x.rot.arm(ID);
   assert.equal(x.marker().attempts, 0);
@@ -349,4 +350,45 @@ test("limit-rotation path with the hold: loop-guard defers and the hold stays ar
   x.rot.arm(ID);
   assert.equal(await x.rot.onReloaded(ID, claude), "deferred:loop-guard");
   assert.equal(x.marker().state, "armed");
+});
+
+// ---- prompt-hold race: a retry's own hook-blocked prompt makes the agent briefly "running"
+test("a brief running turn during landing is waited out, not failed (hook-blocked prompt that triggered the retry)", async () => {
+  let reads = 0;
+  const x = world({ status: () => (++reads <= 3 ? "running" : "idle") });
+  x.rot.arm(ID);
+  x.stash({ sender: "u", text: "prompt that arrived mid-refresh" });
+  assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
+  assert.equal(x.w.sent.length, 1);
+  assert.ok(x.w.sent[0].endsWith("[from u] prompt that arrived mid-refresh"));
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false);
+});
+
+test("a turn that never ends fails after the bounded wait, then attempts exhausted fail OPEN: hold released, stash delivered in order", async () => {
+  const x = world({ status: () => "running" });
+  x.rot.arm(ID);
+  x.stash({ sender: "a", text: "first" }, { sender: "b", text: "second" });
+  assert.equal(await x.rot.onReloaded(ID, claude), "skip:busy");
+  assert.equal(x.marker().state, "failed");
+  assert.equal(x.marker().attempts, 1);
+  assert.equal(x.w.sent.length, 0, "not exhausted yet: nothing delivered");
+  for (let n = 2; n <= 3; n++) {
+    x.fs.t.now += HOLD_MIN_RETRY_GAP_MS + 1;
+    assert.equal(await x.rot.retry(ID, claude), "started");
+    for (let i = 0; i < 50 && x.fs.files.has(`${H}/${ID}.json`) && x.marker().attempts < n; i++) await settle();
+  }
+  for (let i = 0; i < 50 && x.w.sent.length === 0; i++) await settle();
+  assert.equal(x.w.sent.length, 1);
+  assert.ok(x.w.sent[0].includes("NOT refreshed") && x.w.sent[0].endsWith("[from a] first\n[from b] second"), x.w.sent[0]);
+  for (const ext of ["json", "stash"]) assert.equal(x.fs.files.has(`${H}/${ID}.${ext}`), false, ext);
+});
+
+test("fail-open send failure keeps marker and stash; poll fail-opens an already-exhausted marker", async () => {
+  const x = world();
+  x.rot.arm(ID);
+  x.stash({ sender: "a", text: "kept" });
+  for (let i = 0; i < 3; i++) x.fs.files.set(`${H}/${ID}.json`, { data: JSON.stringify({ ...JSON.parse(x.fs.files.get(`${H}/${ID}.json`)!.data), state: "failed", reason: "r", attempts: 3, maxAttempts: 3 }), mtime: 1 });
+  assert.deepEqual(await x.rot.failOpenExhausted(), [ID]);
+  assert.equal(x.w.sent.length, 1);
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false);
 });

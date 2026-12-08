@@ -305,6 +305,7 @@ export default function contribute(server: PluginServerContext) {
     try {
       rotation.sweepStale();
       if (!sdk) return; // no hook has carried a `paseo` yet: nothing can run; the request stays for the next poll
+      for (const id of await rotation.failOpenExhausted()) console.log(`[context-compact] ${id.slice(0, 8)} hold released: attempts exhausted, held messages delivered`);
       const s = await current();
       for (const id of rotation.retryRequests()) {
         const out = await rotation.retry(id, { provider: "claude", enabled: !!s?.rotationSeed });
