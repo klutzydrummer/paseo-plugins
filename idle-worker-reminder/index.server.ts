@@ -9,7 +9,9 @@ import {
   type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported, type Store,
 } from "./shared/decision";
 import { PING_POLL_MS } from "./shared/ping";
+import { RELAY_SCAN_LIMIT, type TimelineEntryLike } from "./shared/relay";
 import { newPingState, relayPings } from "./server/ping";
+import { createRelay } from "./server/relay";
 
 // idle-worker-reminder: WARN ONLY. Never archives. After a worker's turn ends and nothing happens for the delay,
 // append one timeline row to the worker and send one line to its parent. A new turn re-arms; an archive cancels.
@@ -99,6 +101,21 @@ export default function contribute(server: PluginServerContext) {
   let api: PaseoApi | null = null; // hooks hand us the SDK; the poller starts working after the first hook fires
   const meta = new Map<string, { title: string | null; cwd: string | null }>();
 
+  // Final-reply relay (server/relay.ts): a child that ends a turn without messaging its parent has its last reply
+  // forwarded to the parent after RELAY_GRACE_MS. It does not replace the idle reminder above: that one asks the
+  // parent to archive a worker that stayed quiet for the full delay; this one delivers what the worker said.
+  const relay = createRelay({
+    refetch: async (id) => {
+      if (!api) throw new Error("no SDK handle yet");
+      const r = await api.agents.ref(id).timeline.refetch({ direction: "tail", limit: RELAY_SCAN_LIMIT, projection: "projected" });
+      return { entries: r.entries as unknown as TimelineEntryLike[] };
+    },
+    listAgents: async () => { if (!api) throw new Error("no SDK handle yet"); return (await api.agents.list()).entries; },
+    send: async (parent, text) => { if (!api) throw new Error("no SDK handle yet"); await api.agents.ref(parent).send(text, { activeTurnBehavior: "queue" }); },
+    isLimited: (parent, p) => isParentLimited(limited, parent, p),
+    log: (m) => console.log(`[idle-worker-reminder] ${m}`),
+  });
+
   const stateOf = (id: string): ChildState => {
     let st = states.get(id);
     if (!st) { st = { running: false, last: null }; states.set(id, st); }
@@ -148,6 +165,7 @@ export default function contribute(server: PluginServerContext) {
   const removeTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     api = paseo;
     stateOf(agent.id).running = true;
+    relay.turnStarted(agent.id);
     meta.set(agent.id, { title: agent.title, cwd: agent.cwd });
   });
   const removeTurnAfter = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
@@ -159,6 +177,9 @@ export default function contribute(server: PluginServerContext) {
     if (outcome.kind === "failed" && classifyError(outcome.error.message) === "limit") {
       if (!limited.has(agent.id)) { limited.add(agent.id); saveReported(reported); }
     } else if (outcome.kind === "completed" && limited.delete(agent.id)) saveReported(reported);
+    if (outcome.kind === "completed") {
+      relay.arm({ id: agent.id, parent: parentToAlert(agent, labels.get(agent.id)), title: agent.title, turnId });
+    }
     if (outcome.kind === "completed") { if (reported[agent.id] !== undefined) { clearOnSuccess(reported, agent.id); saveReported(reported); } return; }
     if (outcome.kind !== "failed") return;
     const parent = parentToAlert(agent, labels.get(agent.id));
@@ -168,6 +189,7 @@ export default function contribute(server: PluginServerContext) {
   const removeArchive2 = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     api = paseo;
     archived.add(agent.id);
+    relay.cancel(agent.id);
     const hadPending = pending[agent.id] !== undefined;
     delete pending[agent.id];
     if (limited.delete(agent.id) || hadPending) saveReported(reported);
@@ -246,6 +268,7 @@ export default function contribute(server: PluginServerContext) {
         send: (parent, text) => paseo.agents.ref(parent).send(text, { activeTurnBehavior: "queue" }).then(() => undefined),
         log: (m) => console.log(`[idle-worker-reminder] ${m}`),
       });
+      for (const id of sent) relay.pinged(id);
       for (const id of sent) console.log(`[idle-worker-reminder] ping ${id.slice(0, 8)} relayed`);
     } catch (e) { console.error("[idle-worker-reminder] ping poll failed:", (e as Error)?.message ?? e); }
     finally { pinging = false; }
@@ -254,6 +277,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     clearInterval(pingPoll);
+    relay.close();
     for (const id of [...timers.keys()]) cancel(id);
     for (const t of closeTimers.values()) clearTimeout(t);
     closeTimers.clear();
