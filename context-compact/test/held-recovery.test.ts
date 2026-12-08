@@ -273,9 +273,11 @@ test("run-2 replay: failed turn at T, instant completed turn, idle 41k refresh; 
   store.record(ID, "failed", T);
   store.record(ID, "completed", T + 29_500, T + 29_500); // the instant phantom turn must not hide the failure
   assert.equal(store.read(ID)!.failedAt, T);
-  // 1. decision: idle status, 41k, refresh -> clear first
+  // 1. decision: idle status (the status race), 41k, refresh -> clear first only because the failed turn is recent evidence
   const open = { rotationSeed: true, provider: "claude", purpose: "interactive", reason: "refresh", status: "idle", contextTokens: 41_000, thresholdTokens: 30_000 };
-  assert.equal(shouldClearFirst(open), true);
+  assert.equal(shouldClearFirst(open), false, "no failover evidence: a big idle refresh alone never clears");
+  assert.equal(shouldClearFirst({ ...open, recentFailedTurn: true }), true, "failed turn within FAILOVER_TURN_MAX_AGE_MS + 41k above the threshold");
+  assert.equal(shouldClearFirst({ ...open, recentFailedTurn: true, contextTokens: 10_000 }), false, "recent failed turn but small context: no clear");
   // 2. the timeline: Continue arrived 25 ms before the arm, nothing answered it
   const entries = [
     um("earlier work", T - 60_000), am("done", T - 50_000),
@@ -284,9 +286,10 @@ test("run-2 replay: failed turn at T, instant completed turn, idle 41k refresh; 
   ];
   const x = world({ timeline: async (_id, since) => timelineUnansweredUserMessages(entries, since), failedAt: store.read(ID)!.failedAt });
   const marker = x.rot.arm(ID)!;
-  // 3. resume-guard (mirror): above the threshold, this agent's marker armed -> allow
+  // 3. resume-guard (mirror): it now blocks only an errored status; this idle snapshot is never refused, and the armed marker is valid anyway
   const snap = { status: "idle", lastUsage: { contextWindowUsedTokens: 41_000 } };
-  assert.equal(requiresClearFirst("refresh", snap, 30_000), true);
+  assert.equal(requiresClearFirst("refresh", snap, 30_000), false);
+  assert.equal(requiresClearFirst("refresh", { ...snap, status: "error" }, 30_000), true);
   assert.equal(isArmedMarker(marker), true);
   assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
   assert.deepEqual(x.w.timelineSince, [T], "window starts at the failed turn");

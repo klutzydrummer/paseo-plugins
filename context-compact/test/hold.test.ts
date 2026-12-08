@@ -48,13 +48,19 @@ function world(opts: { clearWorks?: boolean; capChars?: number; status?: () => s
 const settle = () => new Promise((r) => setImmediate(r));
 
 // ---- open.before decision
-test("clear-first: refresh|resume above the threshold, any status; unreadable usage fails closed; errored refresh below stays", () => {
-  const base = { rotationSeed: true, provider: "claude", purpose: "interactive", reason: "resume", status: "error", contextTokens: 92_000, thresholdTokens: 30_000 };
+test("clear-first: only a refresh with failover evidence (errored status, limit notice, recent failed turn + big/unknown usage)", () => {
+  const base = { rotationSeed: true, provider: "claude", purpose: "interactive", reason: "refresh", status: "error", contextTokens: 92_000, thresholdTokens: 30_000 };
   assert.equal(shouldClearFirst(base), true);
-  assert.equal(shouldClearFirst({ ...base, reason: "refresh" }), true);
-  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000 }), false, "not above the threshold (resume)");
-  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000, reason: "refresh" }), true, "errored refresh below stays on the rotation path");
-  assert.equal(shouldClearFirst({ ...base, contextTokens: 30_000, reason: "refresh", status: "idle" }), false, "no new guard below the threshold");
+  assert.equal(shouldClearFirst({ ...base, contextTokens: 10_000 }), true, "errored refresh stays on the rotation path at any size");
+  assert.equal(shouldClearFirst({ ...base, contextTokens: undefined }), true, "errored refresh with unreadable usage");
+  assert.equal(shouldClearFirst({ ...base, reason: "resume" }), false, "a daemon-restart resume never clears, even errored and big");
+  assert.equal(shouldClearFirst({ ...base, status: "idle" }), false, "idle and big, no evidence: no clear");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", contextTokens: undefined }), false, "unknown usage is not evidence (fail open)");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", limitNotice: true, contextTokens: 10_000 }), true, "limit notice at any size");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", recentFailedTurn: true }), true, "recent failed turn, above the threshold");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", recentFailedTurn: true, contextTokens: undefined }), true, "recent failed turn, no usable count");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", recentFailedTurn: true, contextTokens: 30_000 }), false, "recent failed turn, not above the threshold");
+  assert.equal(shouldClearFirst({ ...base, status: "idle", recentFailedTurn: false }), false);
   assert.equal(shouldClearFirst({ ...base, reason: "create" }), false);
   assert.equal(shouldClearFirst({ ...base, reason: "import" }), false);
   assert.equal(shouldClearFirst({ ...base, provider: "codex" }), false);
@@ -62,21 +68,27 @@ test("clear-first: refresh|resume above the threshold, any status; unreadable us
   assert.equal(shouldClearFirst({ ...base, rotationSeed: false }), false);
 });
 
-test("clear-first decision table: status x tokens x reason", () => {
+test("clear-first decision table: status x tokens x reason x evidence", () => {
   const base = { rotationSeed: true, provider: "claude", purpose: "interactive", thresholdTokens: 30_000 };
   const tokens: [string, number | undefined][] = [["below", 10_000], ["at", 30_000], ["above", 41_000], ["undefined", undefined], ["NaN", Number.NaN]];
   for (const status of ["idle", "error", "running", undefined]) {
     for (const [tname, contextTokens] of tokens) {
       for (const reason of ["refresh", "resume", "create"]) {
-        let want = false;
-        if (reason !== "create") {
-          const unreadable = contextTokens === undefined || Number.isNaN(contextTokens);
-          want = unreadable || contextTokens! > 30_000 || (reason === "refresh" && status === "error");
+        for (const limitNotice of [false, true]) {
+          for (const recentFailedTurn of [false, true]) {
+            let want = false;
+            if (reason === "refresh") {
+              const unreadable = contextTokens === undefined || Number.isNaN(contextTokens);
+              want = status === "error" || limitNotice || (recentFailedTurn && (unreadable || contextTokens! > 30_000));
+            }
+            assert.equal(shouldClearFirst({ ...base, reason, status, contextTokens, limitNotice, recentFailedTurn }), want, `${status} ${tname} ${reason} limit=${limitNotice} failed=${recentFailedTurn}`);
+          }
         }
-        assert.equal(shouldClearFirst({ ...base, reason, status, contextTokens }), want, `${status} ${tname} ${reason}`);
       }
     }
   }
+  // the flags are optional: omitted means no evidence
+  assert.equal(shouldClearFirst({ ...base, reason: "refresh", status: "idle", contextTokens: 41_000 }), false);
 });
 
 // ---- marker format (must match the hook reference)
@@ -343,13 +355,13 @@ test("stale-armed marker is never released by the plugin: it becomes failed, sta
   assert.equal(x.w.sent.length, 0);
 });
 
-test("limit-rotation path with the hold: loop-guard defers and the hold stays armed (delivery: w19.test.ts)", async () => {
+test("limit-rotation path with the hold: loop-guard skips and RELEASES the hold (delivery: w19.test.ts)", async () => {
   const x = world();
   x.rot.arm(ID);
   assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
   x.rot.arm(ID);
-  assert.equal(await x.rot.onReloaded(ID, claude), "deferred:loop-guard");
-  assert.equal(x.marker().state, "armed");
+  assert.equal(await x.rot.onReloaded(ID, claude), "skip:loop-guard");
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false, "marker released, prompts pass again");
 });
 
 // ---- prompt-hold race: a retry's own hook-blocked prompt makes the agent briefly "running"

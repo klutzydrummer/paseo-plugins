@@ -57,54 +57,54 @@ function world(opts: { timeline?: () => Promise<HeldMessage[]> } = {}) {
 }
 const count = (hay: string, needle: string) => hay.split(needle).length - 1;
 
-// ---- C: the loop guard never loses the message
-test("C: loop guard active -> marker stays armed, stash kept, seed delivered after the window with each held message once", async () => {
+// ---- C: the loop guard never holds messages; it releases the hold and delivers the stash on the current context
+test("C: loop guard active -> skip, marker released at once, stash delivered once on the current context, no clear", async () => {
   const x = world();
   x.rot.arm(ID);
   assert.equal(await x.rot.onReloaded(ID, claude), "seeded");
   assert.equal(x.w.clears, 1);
   x.fs.t.now += 60_000; // a second open one minute later
   x.rot.arm(ID);
-  x.stash({ sender: "user", text: "HELD-MSG-S" });
-  assert.equal(await x.rot.onReloaded(ID, claude), "deferred:loop-guard");
+  x.stash({ sender: "user", text: "HELD-MSG-S" }, { sender: "user", text: "SECOND" });
+  assert.equal(await x.rot.onReloaded(ID, claude), "skip:loop-guard");
   await settle();
-  assert.equal(x.marker().state, "armed", "the hook keeps holding");
   assert.equal(x.w.clears, 1, "no clear inside the window");
-  assert.equal(x.w.sent.length, 1, "nothing sent inside the window");
-  assert.ok(x.fs.files.has(`${H}/${ID}.stash`), "stash retained");
-  // a second prompt arrives mid-window; the marker is refreshed (never goes stale) while we wait
-  x.stash({ sender: "user", text: "SECOND" });
-  for (let i = 0; i < 6; i++) {
-    await settle();
-    x.advance();
-    if (x.w.sent.length > 1) break;
-    assert.equal(x.marker().state, "armed");
-    assert.deepEqual(x.rot.sweepStale(), [], "a deferred marker is never swept to failed");
-  }
-  await settle();
-  await settle();
-  assert.equal(x.w.clears, 2);
-  assert.equal(x.w.sent.length, 2);
-  const seed = x.w.sent[1]!;
-  assert.equal(count(seed, "HELD-MSG-S"), 1);
-  assert.equal(count(seed, "SECOND"), 1);
-  assert.ok(seed.includes("[context-compact seed " + "n".repeat(32) + "]"));
-  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false, "marker released after the seed");
+  assert.equal(x.w.sent.length, 2, "the held messages went out as one message");
+  const msg = x.w.sent[1]!;
+  assert.ok(msg.includes("not refreshed"), msg);
+  assert.equal(count(msg, "HELD-MSG-S"), 1);
+  assert.equal(count(msg, "SECOND"), 1);
+  assert.ok(!msg.includes("[context-compact seed"), "not a seed");
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false, "marker released: the hook no longer holds prompts");
   assert.equal(x.fs.files.has(`${H}/${ID}.stash`), false);
-  assert.ok(x.fs.t.now >= 1_000_000 + LOOP_GUARD_MS);
+  assert.equal(x.advance(), 0, "nothing is waiting on the guard window");
+  assert.ok(x.fs.t.now < 1_000_000 + LOOP_GUARD_MS, "did not wait out the window");
 });
 
-test("C: archive during the window cancels the deferred seed", async () => {
+test("C: loop guard with nothing held -> skip, marker cleared, nothing sent", async () => {
+  const x = world();
+  x.rot.arm(ID);
+  await x.rot.onReloaded(ID, claude);
+  x.rot.arm(ID);
+  assert.equal(await x.rot.onReloaded(ID, claude), "skip:loop-guard");
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false);
+  assert.equal(x.w.clears, 1);
+  assert.equal(x.w.sent.length, 1);
+});
+
+test("C: archive after a loop-guard skip leaves nothing behind and never seeds later", async () => {
   const x = world();
   x.rot.arm(ID);
   await x.rot.onReloaded(ID, claude);
   x.rot.arm(ID);
   x.stash({ sender: "user", text: "m" });
-  assert.equal(await x.rot.onReloaded(ID, claude), "deferred:loop-guard");
+  assert.equal(await x.rot.onReloaded(ID, claude), "skip:loop-guard");
   x.rot.forget(ID);
   for (let i = 0; i < 6; i++) { await settle(); x.advance(); }
   assert.equal(x.w.clears, 1);
-  assert.equal(x.w.sent.length, 1);
+  assert.equal(x.w.sent.length, 2, "seed + the one released delivery; no deferred seed");
+  assert.equal(x.fs.files.has(`${H}/${ID}.json`), false);
+  assert.equal(x.fs.files.has(`${H}/${ID}.stash`), false);
 });
 
 // ---- A: each held message exactly once, source logged
