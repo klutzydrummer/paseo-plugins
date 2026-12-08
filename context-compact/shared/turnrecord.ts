@@ -1,6 +1,7 @@
 // Per-agent record of the last turn's outcome: <dir>/<agentId>.json {kind, at, startedAt?, failedAt?}.
-// Used ONLY to pick the start of the held-message recovery window (see recoverySinceMs); never for the clear-first
-// decision, which depends on context size alone. Pure helpers over an injected fs (shared/ imports no Node modules).
+// Used to pick the start of the held-message recovery window (see recoverySinceMs), and as failover evidence for the
+// clear-first decision: a failed turn under FAILOVER_TURN_MAX_AGE_MS old (shared/hold.ts). Pure helpers over an
+// injected fs (shared/ imports no Node modules).
 
 import { isValidAgentId } from "./stow.ts";
 import type { HoldFs } from "./hold.ts";

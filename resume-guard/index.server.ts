@@ -31,8 +31,8 @@ import { DEFAULT_ROTATION_EXEMPT_MINUTES, DEFAULT_THRESHOLD_TOKENS, resumeGuardS
 // "error" with limit evidence within RETRY_WINDOW_MS of an allow is re-allowed (max RETRY_MAX times, retry count in
 // memory only); after that window the one-shot is spent and the 30-min limit applies.
 //
-// Clear-first hold: context-compact's agent.open.before runs first and, for a "refresh" or "resume" above its
-// threshold (any status; unreadable usage counts as above) or a refresh of an errored agent, arms a hold marker for the agent (or throws, refusing the open). An armed marker
+// Clear-first hold: context-compact's agent.open.before runs first and, for a ZeroSub failover "refresh" (errored
+// agent, a limit notice, or a just-failed turn), arms a hold marker for the agent (or throws, refusing the open). An armed marker
 // for this agent is allowed through here, before the limit-evidence logic (which stays as a fallback).
 //
 // Known limit: a throw from agent.open.before surfaces to the client as the generic
@@ -198,18 +198,10 @@ export default function contribute(
       await ref.refresh();
       snapshot = { status: ref.status, lastUsage: ref.lastUsage };
     } catch (error) {
-      // Unreadable snapshot. A refresh/resume could be a full context, so it needs THIS agent's armed hold (fail
-      // closed); other reasons keep the old fail-open (blocking would stall every open on a transient SDK failure).
-      if (request.reason === "refresh" || request.reason === "resume") {
-        if (holdArmed(holdDir, request.agentId)) {
-          console.log(`[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: allow: snapshot unreadable, clear-first hold armed`);
-          return undefined;
-        }
-        console.error(`[resume-guard] ${request.agentId.slice(0, 8)} snapshot unreadable, no armed hold: refusing:`, (error as Error)?.message ?? error);
-        throw new Error(buildDenyMessage());
-      }
+      // Unreadable snapshot: no evidence of a failover, so allow (a hold is only armed for a failover reload; refusing
+      // here would block a healthy agent's resume or routine refresh on a transient SDK failure).
       console.error(
-        `[resume-guard] ${request.agentId.slice(0, 8)} snapshot unreadable, allowing open:`,
+        `[resume-guard] ${request.agentId.slice(0, 8)} ${request.reason}: snapshot unreadable, allowing open:`,
         (error as Error)?.message ?? error,
       );
       return undefined;

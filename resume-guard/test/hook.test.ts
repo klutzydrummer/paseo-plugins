@@ -147,10 +147,9 @@ test("snapshot unreadable: non-refresh/resume reasons still fail open", async ()
   for (const reason of [undefined, "create", "import"]) assert.equal(await harness({ refreshError: true, reason }).run(), undefined);
 });
 
-test("snapshot unreadable on refresh/resume: refused without an armed marker, allowed with one", async () => {
+test("snapshot unreadable on refresh/resume: allowed (no failover evidence), marker or not", async () => {
   for (const reason of ["refresh", "resume"]) {
-    await assert.rejects(harness({ refreshError: true, reason, holdDir: holdDirWith() }).run(), (e: Error) => e.message === REFUSAL);
-    await assert.rejects(harness({ refreshError: true, reason, holdDir: holdDirWith(ARMED, "other-agent") }).run(), (e: Error) => e.message === REFUSAL);
+    assert.equal(await harness({ refreshError: true, reason, holdDir: holdDirWith() }).run(), undefined);
     assert.equal(await harness({ refreshError: true, reason, holdDir: holdDirWith(ARMED) }).run(), undefined);
   }
 });
@@ -243,8 +242,8 @@ test("rotation: error + refresh without limit evidence denied", async () => {
   await assert.rejects(rotating({ timelineTexts: ["ordinary crash"] }).run(), /too large to resume directly/);
 });
 
-test("rotation: non-error status above the threshold now needs an armed hold (always-clear)", async () => {
-  await assert.rejects(rotating({ status: "idle" }).run(), (e: Error) => e.message === REFUSAL);
+test("rotation: a healthy (non-error) refresh above the threshold is allowed without a hold", async () => {
+  assert.equal(await rotating({ status: "idle", holdDir: holdDirWith() }).run(), undefined);
   assert.equal(await rotating({ status: "idle", holdDir: holdDirWith(ARMED) }).run(), undefined);
 });
 
@@ -325,23 +324,26 @@ test("hold: create and import stay refused even with an armed marker", async () 
   }
 });
 
-// Always-clear: refresh/resume above the threshold needs THIS agent's armed marker whatever the status.
-test("always-clear: idle/running/unknown above the threshold: no marker refused, armed allowed, other agent's refused", async () => {
+// Failover-only clear-first: a healthy agent's resume (daemon restart) or routine refresh (plugin reload, model switch)
+// is allowed whatever its size; only an errored refresh above the threshold needs THIS agent's armed marker.
+test("failover-only: idle/running/unknown above the threshold: allowed with or without a marker (resume and refresh)", async () => {
   for (const status of ["idle", "running", "closed", "initializing", null]) {
     for (const reason of ["refresh", "resume"]) {
-      const h = (dir: string) => harness({ status, lastUsage: { contextWindowUsedTokens: 41_000 }, reason, holdDir: dir });
-      await assert.rejects(h(holdDirWith()).run(), (e: Error) => e.message === REFUSAL);
+      const h = (dir: string) => harness({ status, lastUsage: { contextWindowUsedTokens: 410_000 }, reason, holdDir: dir });
+      assert.equal(await h(holdDirWith()).run(), undefined);
       assert.equal(await h(holdDirWith(ARMED)).run(), undefined);
-      await assert.rejects(h(holdDirWith(ARMED, "other-agent")).run(), (e: Error) => e.message === REFUSAL);
+      assert.equal(await h(holdDirWith(ARMED, "other-agent")).run(), undefined);
     }
   }
 });
 
-test("always-clear: unreadable usage counts as above (refused without a marker, allowed with one)", async () => {
+test("failover-only: unreadable usage on a healthy agent is allowed; on an errored refresh it needs the marker", async () => {
   for (const lastUsage of [null, {}, { contextWindowUsedTokens: Number.NaN }]) {
-    const h = (dir: string) => harness({ status: "idle", lastUsage, reason: "refresh", holdDir: dir });
-    await assert.rejects(h(holdDirWith()).run(), (e: Error) => e.message === REFUSAL);
-    assert.equal(await h(holdDirWith(ARMED)).run(), undefined);
+    assert.equal(await harness({ status: "idle", lastUsage, reason: "refresh", holdDir: holdDirWith() }).run(), undefined);
+    assert.equal(await harness({ status: "idle", lastUsage, reason: "resume", holdDir: holdDirWith() }).run(), undefined);
+    const errored = (dir: string) => harness({ status: "error", lastUsage, reason: "refresh", timelineTexts: ["ordinary crash"], holdDir: dir });
+    await assert.rejects(errored(holdDirWith()).run(), (e: Error) => e.message === REFUSAL);
+    assert.equal(await errored(holdDirWith(ARMED)).run(), undefined);
   }
 });
 
@@ -354,9 +356,10 @@ test("always-clear: below the threshold and other reasons are unchanged", async 
   }
 });
 
-test("always-clear: the limit-evidence allow stays a fallback for errored refreshes only", async () => {
+test("failover-only: the limit-evidence allow stays a fallback for errored refreshes; healthy refreshes just pass", async () => {
   assert.equal(await rotating({ holdDir: holdDirWith() }).run(), undefined);
-  await assert.rejects(rotating({ status: "idle", holdDir: holdDirWith() }).run(), (e: Error) => e.message === REFUSAL);
+  assert.equal(await rotating({ status: "idle", holdDir: holdDirWith() }).run(), undefined);
+  await assert.rejects(rotating({ timelineTexts: ["ordinary crash"], holdDir: holdDirWith() }).run(), (e: Error) => e.message === REFUSAL);
 });
 
 test("non-claude provider (antigravity) is never blocked or refused, even errored and over threshold", async () => {

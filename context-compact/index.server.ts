@@ -6,7 +6,7 @@ import path from "node:path";
 import fsNode from "node:fs";
 import { createLabelStore } from "./shared/labels";
 import { createStow, STOW_MAX_AGE_MS } from "./shared/stow";
-import { shouldClearFirst } from "./shared/hold";
+import { FAILOVER_TURN_MAX_AGE_MS, hasLimitNotice, shouldClearFirst } from "./shared/hold";
 import { createTurnStore } from "./shared/turnrecord";
 import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarker, timelineUnansweredUserMessages } from "./shared/rotation";
 import { logFire, roleOf } from "./server/firelog";
@@ -367,30 +367,47 @@ export default function contribute(server: PluginServerContext) {
     // ZeroSub failover reload (the same discriminator resume-guard uses). The sequence runs detached and polls until the
     // agent is idle again, so this hook returns at once and never awaits a write to the opening agent.
     let armError: string | null = null;
-    if (s?.rotationSeed && (request.reason === "refresh" || request.reason === "resume") && request.purpose === "interactive") {
+    // An agent that moved off Claude (e.g. to antigravity) mid-refresh: its /clear can never be confirmed, so drop the
+    // hold and deliver what it stashed instead of leaving a stale marker behind (detached; never awaits the open).
+    if (request.provider !== "claude" && rotation.holdEnabled()) {
+      void rotation.releaseHeld(request.agentId, `the agent moved to ${request.provider}`);
+    }
+    if (s?.rotationSeed && request.reason === "refresh" && request.purpose === "interactive" && request.provider === "claude") {
       try {
-        // A snapshot read that throws counts as unreadable status and usage: shouldClearFirst then fails closed.
+        // A snapshot read that throws counts as no evidence: a routine refresh is never held on a guess.
         let status: string | undefined;
         let contextTokens: number | undefined;
+        let limitNotice = false;
         try {
           const ref = paseo.agents.ref(request.agentId);
           await ref.refresh();
           status = ref.status;
           contextTokens = ref.lastUsage?.contextWindowUsedTokens;
+          limitNotice = hasLimitNotice((ref as { lastError?: unknown }).lastError);
         } catch (error) {
-          console.error(`[context-compact] ${request.agentId.slice(0, 8)} snapshot read failed, treating usage as unreadable:`, (error as Error)?.message ?? error);
+          console.error(`[context-compact] ${request.agentId.slice(0, 8)} snapshot read failed, no failover evidence:`, (error as Error)?.message ?? error);
         }
-        if (
-          shouldClearFirst({
-            rotationSeed: s.rotationSeed,
-            provider: request.provider,
-            purpose: request.purpose,
-            reason: request.reason,
-            status,
-            contextTokens,
-            thresholdTokens: s.clearFirstThresholdTokens,
-          })
-        ) {
+        let failedAt: number | undefined;
+        try {
+          failedAt = turns.read(request.agentId)?.failedAt;
+        } catch {
+          failedAt = undefined;
+        }
+        const recentFailedTurn = typeof failedAt === "number" && Date.now() - failedAt < FAILOVER_TURN_MAX_AGE_MS;
+        const clearFirst = shouldClearFirst({
+          rotationSeed: s.rotationSeed,
+          provider: request.provider,
+          purpose: request.purpose,
+          reason: request.reason,
+          status,
+          contextTokens,
+          thresholdTokens: s.clearFirstThresholdTokens,
+          limitNotice,
+          recentFailedTurn,
+        });
+        if (clearFirst && rotation.recentlySeeded(request.agentId)) {
+          console.log(`[context-compact] ${request.agentId.slice(0, 8)} refresh: failover evidence, but refreshed under 10 min ago; no hold`);
+        } else if (clearFirst) {
           // Arm the prompt hold BEFORE returning (the session launches after this hook): any prompt that reaches the
           // agent from now on is stashed by the managed hook until the clear is confirmed and the seed is sent.
           // Fail closed: if the marker cannot be written, nothing starts and the open is refused (resume-guard also

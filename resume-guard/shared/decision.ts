@@ -19,12 +19,13 @@ export function shouldBlockResume(snapshot: ResumeSnapshot, thresholdTokens: num
 }
 
 /**
- * Mirror of context-compact's shouldClearFirst size test (plugins do not share code): a "refresh" or "resume" whose
- * recorded context is above the threshold, whatever the live status. A missing or non-finite count counts as above
- * (fail closed). Such an open is allowed only when this agent's clear-first hold is armed.
+ * Mirror of context-compact's shouldClearFirst (plugins do not share code): only a ZeroSub failover reload clears
+ * first, so only a "refresh" of an errored agent whose recorded context is above the threshold (or has no usable
+ * count) needs this agent's armed hold. A resume (daemon restart) or a routine refresh (plugin reload, model switch)
+ * of a healthy agent never does.
  */
 export function requiresClearFirst(reason: string | undefined, snapshot: ResumeSnapshot, thresholdTokens: number): boolean {
-  if (reason !== "refresh" && reason !== "resume") return false;
+  if (reason !== "refresh" || snapshot.status !== "error") return false;
   const used = snapshot.lastUsage?.contextWindowUsedTokens;
   return typeof used !== "number" || !Number.isFinite(used) || used > thresholdTokens;
 }

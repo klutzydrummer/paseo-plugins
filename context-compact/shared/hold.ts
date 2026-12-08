@@ -37,13 +37,21 @@ export interface HeldMessage {
   source?: "stash" | "timeline";
 }
 
+/** A failed/canceled turn at most this old counts as failover evidence when the status already reads idle. */
+export const FAILOVER_TURN_MAX_AGE_MS = 5 * 60 * 1000;
+
+/** A CLI account-limit notice (copied in resume-guard/shared/decision.ts; plugins do not share code). */
+const LIMIT_NOTICE = /\byou['\u2019]ve (?:hit|reached) your [^\n]{0,60}?limit\b|\busage limit has been reached\b/i;
+export const hasLimitNotice = (text: unknown): boolean => typeof text === "string" && LIMIT_NOTICE.test(text);
+
 /**
- * Does an open go into the clear-and-seed path (and so arm the hold first)? Claude, interactive, rotationSeed on, and
- * a "refresh" or "resume" whose recorded context (lastUsage.contextWindowUsedTokens) is ABOVE the threshold, whatever
- * the live status (the status races: a send that beats a reload makes an errored agent read "idle"). A missing or
- * non-finite token count counts as above (fail closed: a clear costs one handoff, a resume of a full context costs a
- * paid turn). At or below the threshold only the old case stays: a refresh of an errored agent (ZeroSub's limit
- * rotation). Anything else is unchanged.
+ * Does an open go into the clear-and-seed path (and so arm the hold first)? Only a ZeroSub failover reload does:
+ * Claude, interactive, rotationSeed on, reason "refresh", AND failover evidence:
+ *   - status "error", or the agent's lastError is a CLI limit notice (any context size); or
+ *   - a failed turn within FAILOVER_TURN_MAX_AGE_MS (the status race: a send that beats the reload makes an errored
+ *     agent read "idle") with a recorded context above the threshold, or no usable count.
+ * A "resume" (daemon restart), a plugin reload, a model switch or any other routine refresh never clears and never
+ * holds prompts. Unknown usage on its own is not evidence.
  */
 export function shouldClearFirst(i: {
   rotationSeed: boolean;
@@ -53,13 +61,15 @@ export function shouldClearFirst(i: {
   status: string | undefined;
   contextTokens: number | undefined;
   thresholdTokens: number;
+  limitNotice?: boolean;
+  recentFailedTurn?: boolean;
 }): boolean {
   if (!i.rotationSeed || i.provider !== "claude" || i.purpose !== "interactive") return false;
-  if (i.reason !== "refresh" && i.reason !== "resume") return false;
+  if (i.reason !== "refresh") return false;
+  if (i.status === "error" || i.limitNotice === true) return true;
+  if (i.recentFailedTurn !== true) return false;
   const t = i.contextTokens;
-  if (typeof t !== "number" || !Number.isFinite(t)) return true;
-  if (t > i.thresholdTokens) return true;
-  return i.reason === "refresh" && i.status === "error";
+  return typeof t !== "number" || !Number.isFinite(t) || t > i.thresholdTokens;
 }
 
 /**

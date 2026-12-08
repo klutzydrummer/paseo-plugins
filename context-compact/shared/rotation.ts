@@ -12,8 +12,6 @@ export const SEED_CAP_CHARS = 40_000;
 export const TOOL_RESULT_CAP = 500;
 export const TOOL_INPUT_CAP = 300;
 export const LOOP_GUARD_MS = 10 * 60 * 1000;
-/** While deferred by the loop guard the armed marker's epoch is refreshed this often (inside the 10 min stale limit). */
-export const DEFER_REARM_MS = 4 * 60 * 1000;
 /** A seed attempt that has not finished after this long is treated as dead, so "inflight" cannot wedge an agent. */
 export const INFLIGHT_MAX_MS = 20 * 60 * 1000;
 export const DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -388,8 +386,6 @@ export type RotationOutcome =
   | "skip:non-claude"
   | "skip:inflight"
   | "skip:loop-guard"
-  /** The loop guard blocked this attempt but a hold is armed: the clear+seed runs when the guard window ends. */
-  | "deferred:loop-guard"
   | "skip:busy"
   | "skip:not-landed"
   | "failed"
@@ -429,8 +425,6 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     inflightSince.delete(id);
     return false;
   };
-  /** Per-agent generation of the pending loop-guard deferral; a newer attempt, an archive or a wake-up clears it. */
-  const deferGen = new Map<string, number>();
   const lastSeedAt = new Map<string, number>();
   const lastAttemptAt = new Map<string, number>();
   const hold: Hold | null = o.holdDir ? createHold(o.fs, o.holdDir, now, o.makeNonce) : null;
@@ -613,35 +607,32 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
   }
 
   /**
-   * Wait out the loop-guard window with the marker still armed, then run the normal sequence. The marker's epoch is
-   * refreshed every few minutes so neither the hook nor sweepStale() turns it into "failed" while we wait. A newer
-   * attempt, an archive (forget) or a vanished marker cancels the wait.
+   * Drop the hold without refreshing: the marker goes at once (new prompts pass the hook again), then any stashed
+   * prompts are handed to the agent, in order, as ONE message on its current context once it is idle (bounded wait;
+   * sent anyway after it). A failed send keeps the stash (logged); the marker never comes back. Never holds prompts.
    */
-  function defer(self: { lastHandoff(id: string): string | null }, agentId: string, info: { provider: string; enabled: boolean }, untilMs: number) {
-    const gen = (deferGen.get(agentId) ?? 0) + 1;
-    deferGen.set(agentId, gen);
-    log(`${agentId.slice(0, 8)} rotation seed: loop guard active, hold stays armed; the clear+seed runs in ${Math.max(0, untilMs - now())} ms`);
-    void (async () => {
-      try {
-        while (now() < untilMs) {
-          await sleep(Math.min(untilMs - now(), DEFER_REARM_MS));
-          if (deferGen.get(agentId) !== gen) return;
-          if (!hold?.read(agentId)) return;
-          if (now() < untilMs) hold.rearm(agentId);
-        }
-        if (deferGen.get(agentId) !== gen) return;
-        deferGen.delete(agentId);
-        const m = hold?.read(agentId);
-        if (!m || m.state === "failed") return; // gone, or the hook's retry path owns it
-        hold!.rearm(agentId);
-        const out = await run(self, agentId, info, true);
-        log(`${agentId.slice(0, 8)} deferred rotation seed: ${out}`);
-      } catch (e) {
-        holdFail(agentId, `the deferred refresh hit an error: ${(e as Error).message}`);
-        await failOpen(agentId);
-        logError(`${agentId.slice(0, 8)} deferred rotation seed crashed: ${(e as Error).message}`);
-      }
-    })();
+  async function releaseHeld(agentId: string, why: string): Promise<number> {
+    if (!hold || !isValidAgentId(agentId)) return 0;
+    const short = agentId.slice(0, 8);
+    if (!hold.read(agentId)) return 0;
+    hold.release(agentId);
+    hold.removeRetry(agentId);
+    const held = mergeHeld(hold.readStash(agentId), [], undefined);
+    if (held.length === 0) {
+      hold.clearAll(agentId);
+      log(`${short} hold released (${why}); nothing was held`);
+      return 0;
+    }
+    try {
+      const deadline = now() + PRE_CLEAR_IDLE_TIMEOUT_MS;
+      while (now() < deadline && (await deps.getStatus(agentId)) !== "idle") await sleep(o.landingPollMs ?? 500);
+      await deps.sendText(agentId, `[context-compact] Your context was not refreshed (${why}).${heldSection(held)}`);
+      hold.clearAll(agentId);
+      log(`${short} hold released (${why}); ${held.length} held message(s) delivered on the current context`);
+    } catch (e) {
+      logError(`${short} hold released (${why}) but delivering ${held.length} held message(s) failed (${(e as Error).message}); the stash is kept`);
+    }
+    return held.length;
   }
 
   /** Landing wait, delta, pending file, deliver. `retry` skips the loop guard (a retry is the same attempt sequence). */
@@ -652,15 +643,11 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
     if (isInflight(agentId)) return "skip:inflight";
     const last = lastSeedAt.get(agentId);
     if (!retry && last !== undefined && now() - last < LOOP_GUARD_MS) {
-      // Never lose the user's message: with a hold armed, keep it armed (the hook keeps stashing every prompt) and run
-      // the same clear -> seed once the guard window ends. Without a hold there is nothing to protect: plain skip.
-      if (hold?.read(agentId)) {
-        defer(self, agentId, info, last + LOOP_GUARD_MS);
-        return "deferred:loop-guard";
-      }
+      // The context was refreshed under 10 minutes ago, so it is small: nothing to do. Never keep prompts held while
+      // waiting; any hold is released and its stash delivered on the current context.
+      await releaseHeld(agentId, "it was already refreshed in the last 10 minutes");
       return "skip:loop-guard";
     }
-    deferGen.delete(agentId);
     inflightSince.set(agentId, now());
     lastAttemptAt.set(agentId, now());
     try {
@@ -783,13 +770,26 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       return run(this, agentId, info, false);
     },
     holdEnabled: () => hold !== null,
+    /** A seed went out under LOOP_GUARD_MS ago (memory only), so the context is fresh: do not arm a hold for it. */
+    recentlySeeded(agentId: string): boolean {
+      const last = lastSeedAt.get(agentId);
+      return last !== undefined && now() - last < LOOP_GUARD_MS;
+    },
+    /** Drop the hold without refreshing (e.g. the agent moved off Claude) and deliver its stash. Never throws. */
+    async releaseHeld(agentId: string, why: string): Promise<number> {
+      try {
+        return await releaseHeld(agentId, why);
+      } catch (e) {
+        logError(`${agentId.slice(0, 8)} releasing the hold failed: ${(e as Error).message}`);
+        return 0;
+      }
+    },
     /** Arm the hold before the session launches (a reopen resets attempts). Throws if the marker cannot be written. */
     arm(agentId: string) {
       return hold ? hold.arm(agentId) : null;
     },
     /** Archive: the marker, stash and retry request go, and so does any pending seed. */
     forget(agentId: string) {
-      deferGen.delete(agentId);
       hold?.clearAll(agentId);
       unlink(`${pendingDir}/${agentId}.json`);
     },
@@ -817,7 +817,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       if (!hold) return out;
       for (const id of hold.markerIds()) {
         const m = hold.read(id);
-        if (!m || m.state !== "armed" || isInflight(id) || deferGen.has(id)) continue;
+        if (!m || m.state !== "armed" || isInflight(id)) continue;
         if (now() - m.epoch * 1000 > HOLD_STALE_MS) {
           hold.fail(id, "refresh did not finish within 10 minutes", false);
           out.push(id);
@@ -830,7 +830,7 @@ export function createRotation(deps: RotationDeps, o: RotationOptions) {
       const out: string[] = [];
       if (!hold) return out;
       for (const id of hold.markerIds()) {
-        if (isInflight(id) || deferGen.has(id)) continue;
+        if (isInflight(id)) continue;
         if (await failOpen(id)) out.push(id);
       }
       return out;
