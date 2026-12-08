@@ -122,3 +122,83 @@ test("pure: summarize, key, format", () => {
   assert.equal(f.split("```").length, 3); // only the framing fence
   assert.ok(f.length < RELAY_TEXT_MAX + 300);
 });
+
+// ---- background-work skip (backgroundWork.count on the child's snapshot) ----
+const BG_POLL = 30_000, BG_LIMIT = 30 * 60_000;
+function bgHarness(count: number | undefined | "absent") {
+  const st = { count };
+  const sent: string[] = [];
+  const timers: Array<{ fn: () => void; ms: number; live: boolean }> = [];
+  let clock = 1000;
+  const r = createRelay({
+    refetch: async () => ({ entries: [say(QUESTION)] as never }),
+    listAgents: async () => [{ agent: { id: PARENT, status: "running", archivedAt: null } }, { agent: st.count === "absent" ? { id: CHILD } : { id: CHILD, backgroundWork: { count: st.count } } }],
+    send: async (_p, text) => { sent.push(text); },
+    now: () => clock,
+    setTimer: (fn, ms) => { const t = { fn, ms, live: true }; timers.push(t); return t; },
+    clearTimer: (t) => { (t as { live: boolean }).live = false; },
+    bgPollMs: BG_POLL, bgLimitMs: BG_LIMIT,
+  });
+  const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res)); };
+  const fireNext = async (advanceMs: number) => { clock += advanceMs; const t = timers.filter((x) => x.live).pop(); assert.ok(t, "a live timer"); t.live = false; t.fn(); await flush(); };
+  return { st, sent, timers, r, fireNext, arm: (turnId: string | null = "t1") => r.arm({ id: CHILD, parent: PARENT, title: "fix the bug", turnId }) };
+}
+
+test("bg 1. count>0 at the relay moment: no send, re-armed at the poll interval", async () => {
+  const b = bgHarness(2);
+  b.arm(); await b.fireNext(RELAY_GRACE_MS);
+  assert.equal(b.sent.length, 0);
+  const live = b.timers.filter((t) => t.live);
+  assert.equal(live.length, 1);
+  assert.equal(live[0]!.ms, BG_POLL);
+});
+
+test("bg 2. count 0 and missing/invalid field: relays at the grace", async () => {
+  for (const c of [0, "absent"] as const) {
+    const b = bgHarness(c); b.arm(); await b.fireNext(RELAY_GRACE_MS);
+    assert.equal(b.sent.length, 1, String(c));
+    assert.doesNotMatch(b.sent[0]!, /possible stall/);
+  }
+  const bad = bgHarness("x" as never); bad.arm(); await bad.fireNext(RELAY_GRACE_MS);
+  assert.equal(bad.sent.length, 1);
+});
+
+test("bg 3. bg>0 then drops to 0 before the limit: sends at that poll, once, no stall note", async () => {
+  const b = bgHarness(1);
+  b.arm(); await b.fireNext(RELAY_GRACE_MS);
+  await b.fireNext(BG_POLL); await b.fireNext(BG_POLL);
+  assert.equal(b.sent.length, 0);
+  b.st.count = 0;
+  await b.fireNext(BG_POLL);
+  assert.equal(b.sent.length, 1);
+  assert.doesNotMatch(b.sent[0]!, /possible stall/);
+  assert.equal(b.timers.filter((t) => t.live).length, 0);
+});
+
+test("bg 4. bg>0 past the limit: exactly one send with the stall note, then polling stops", async () => {
+  const b = bgHarness(3);
+  b.arm(); await b.fireNext(RELAY_GRACE_MS);
+  await b.fireNext(BG_LIMIT / 2);
+  assert.equal(b.sent.length, 0);
+  await b.fireNext(BG_LIMIT / 2);
+  assert.equal(b.sent.length, 1);
+  assert.match(b.sent[0]!, /^\[note: its background work has been running 30\+ min with no new turn \(possible stall\)\]/);
+  assert.match(b.sent[0]!, /which branch should I base/);
+  assert.equal(b.timers.filter((t) => t.live).length, 0);
+  b.arm(); // same turn ends again: dedup
+  await b.fireNext(RELAY_GRACE_MS + BG_LIMIT);
+  assert.equal(b.sent.length, 1);
+});
+
+test("bg 5. a new turn or cancel cancels the pending bg poll", async () => {
+  const b = bgHarness(1);
+  b.arm(); await b.fireNext(RELAY_GRACE_MS);
+  assert.equal(b.timers.filter((t) => t.live).length, 1);
+  b.r.turnStarted(CHILD);
+  assert.equal(b.timers.filter((t) => t.live).length, 0);
+  const c = bgHarness(1);
+  c.arm(); await c.fireNext(RELAY_GRACE_MS);
+  c.r.cancel(CHILD);
+  assert.equal(c.timers.filter((t) => t.live).length, 0);
+  assert.equal(c.sent.length, 0);
+});

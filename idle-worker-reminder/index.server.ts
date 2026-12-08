@@ -9,7 +9,7 @@ import {
   type ChildState, type ErrorCause, type IncidentKind, type Labels, type Pending, type Reported, type Store,
 } from "./shared/decision";
 import { PING_POLL_MS } from "./shared/ping";
-import { RELAY_SCAN_LIMIT, type TimelineEntryLike } from "./shared/relay";
+import { RELAY_SCAN_LIMIT, backgroundCountOf, type TimelineEntryLike } from "./shared/relay";
 import { newPingState, relayPings } from "./server/ping";
 import { createRelay } from "./server/relay";
 
@@ -113,6 +113,14 @@ export default function contribute(server: PluginServerContext) {
     listAgents: async () => { if (!api) throw new Error("no SDK handle yet"); return (await api.agents.list()).entries; },
     send: async (parent, text) => { if (!api) throw new Error("no SDK handle yet"); await api.agents.ref(parent).send(text, { activeTurnBehavior: "queue" }); },
     isLimited: (parent, p) => isParentLimited(limited, parent, p),
+    // backgroundWork is not in the SDK typings: read it from the list entry, else from a refreshed ref; unknown => null (relay).
+    backgroundCount: async (id, listed) => {
+      const fromList = backgroundCountOf(listed);
+      if (fromList !== null || !api) return fromList;
+      const ref = api.agents.ref(id) as unknown as { refresh?: () => Promise<unknown>; backgroundWork?: unknown; agent?: unknown; snapshot?: unknown };
+      await ref.refresh?.();
+      return backgroundCountOf(ref) ?? backgroundCountOf(ref.agent) ?? backgroundCountOf(ref.snapshot);
+    },
     log: (m) => console.log(`[idle-worker-reminder] ${m}`),
   });
 
