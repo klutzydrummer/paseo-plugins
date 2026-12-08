@@ -49,7 +49,8 @@ export function createRelay(d: RelayDeps) {
     const [{ entries }, list] = await Promise.all([d.refetch(a.id), d.listAgents()]);
     if (stale()) return "stale";
     const summary = summarizeTurn(entries, a.turnId, parent);
-    const key = relayKey(a.turnId, summary.messageId);
+    const k = relayKey(a.turnId, summary.messageId);
+    const key = k === null ? null : `${a.id}:${k}`; // per child: turn ids are only unique within one
     const pe = list.find((e) => (e.agent as { id?: string })?.id === parent)?.agent as RelayParent | undefined;
     const ping = pingedAt.get(a.id);
     const dec = decideRelay({
@@ -58,7 +59,7 @@ export function createRelay(d: RelayDeps) {
       parentLimited: pe ? (d.isLimited?.(parent, pe) ?? false) : false,
     });
     if (!dec.send) return dec.reason;
-    const rk = `${a.id}:${key}`;
+    const rk = key!;
     relayed.add(rk); // recorded first: a second idle of this turn must not double-send
     if (relayed.size > SEEN_MAX) relayed.delete(relayed.values().next().value as string);
     try {
