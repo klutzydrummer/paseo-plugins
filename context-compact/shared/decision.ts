@@ -90,6 +90,14 @@ export interface NudgeState {
 }
 export const FRESH_NUDGE: NudgeState = { level: 0, lastTokens: 0, turns: 0 };
 
+/**
+ * Single hard threshold. With the ceiling lock live (flag on and a ceiling > 0) the lock's first directive IS the hard
+ * message, so the separate hard nudge never fires (no double fire at one crossing). With the lock off, the hard nudge
+ * (hardTokens, else hardHandoffPct) stays as before.
+ */
+export const hardNudgeSuppressed = (s: Partial<Pick<ContextCompactSettings, "hardCeilingEnabled" | "hardCeilingTokens">>): boolean =>
+  !!s.hardCeilingEnabled && (s.hardCeilingTokens ?? 0) > 0;
+
 const usesTokenLimits = (s: LimitSettings): boolean => (s.softTokens ?? 0) > 0 || (s.hardTokens ?? 0) > 0;
 
 /**
@@ -101,14 +109,17 @@ const usesTokenLimits = (s: LimitSettings): boolean => (s.softTokens ?? 0) > 0 |
 export function classifyTokens(
   tokens: number,
   s: Pick<ContextCompactSettings, "handoffPct" | "compactPct" | "hardHandoffPct" | "windowTokens"> &
-    Partial<Pick<ContextCompactSettings, "softTokens" | "hardTokens" | "softRepeatTokens" | "softRepeatTurns">>,
+    Partial<
+      Pick<ContextCompactSettings, "softTokens" | "hardTokens" | "softRepeatTokens" | "softRepeatTurns" | "hardCeilingEnabled" | "hardCeilingTokens">
+    >,
   st: NudgeState,
 ): "rearm" | "skip" | "soft" | "hard" {
+  const noHard = hardNudgeSuppressed(s);
   let v: "rearm" | "skip" | "soft" | "hard";
   let atCompact = false;
   if (usesTokenLimits(s)) {
     const soft = softLimitTokens(s);
-    const hard = hardLimitTokens(s);
+    const hard = noHard ? 0 : hardLimitTokens(s);
     atCompact = tokens >= Math.round((s.compactPct / 100) * s.windowTokens);
     if (tokens < soft) v = "rearm";
     else if (atCompact) v = "skip";
@@ -117,7 +128,7 @@ export function classifyTokens(
     else v = "skip";
   } else {
     const pct = contextPct(tokens, s.windowTokens);
-    v = classifyPct(pct, s, st.level);
+    v = classifyPct(pct, noHard ? { ...s, hardHandoffPct: 0 } : s, st.level);
     atCompact = pct >= s.compactPct;
   }
   if (v === "skip" && st.level === 1 && !atCompact) {

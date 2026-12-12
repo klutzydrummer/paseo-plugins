@@ -9,17 +9,15 @@ Open Settings, then Plugins, then Context Compact.
 | Setting | Default | Effect |
 |---|---|---|
 | Enabled | on | Turns the plugin on or off |
-| Compact at % | 60 | Passed to Claude Code as `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` |
-| Window tokens | 1,000,000 | Passed as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; the percentage applies to this window |
-| Providers | `claude` | Paseo providers whose sessions get these settings |
-| Nudge at % | 45 | Once a top-level agent's context passes this, it gets one prompt asking it to update its notes; 0 turns the nudge off |
-| Nudge text | editable | Placeholders `{pct}`, `{window}`, `{compact}` and `{tokens}` |
-| Soft limit / hard nudge limit (tokens) | 0 | Absolute token limits; 0 uses the percent |
-| Repeat soft every N tokens / N turns | 0 | Re-send the soft reminder; 0 = once |
-| Hard ceiling enabled | off | Optional lock: an agent over the ceiling gets a lock directive every turn |
-| Ceiling (tokens) | 0 | The lock ceiling; 0 = none |
-| Lock auto-releases after | 30 min / 10 directives | Fail-open caps; then plain reminders only |
-| Lock text, Lock text (no stow_handoff) | editable | Placeholders `{tokens} {ceiling} {pct} {window} {compact} {orchDir} {task} {parent} {minutes}` |
+| Remind agents at (tokens) | 0 | Soft limit. 0 uses the percent in Advanced (Soft limit, % of window) |
+| Repeat the reminder | Once | Once, every N turns, or every N tokens |
+| Reminder text | editable | Multi-line, with Reset to default. Placeholders `{pct}`, `{window}`, `{compact}` and `{tokens}` |
+| Hard ceiling lock | off | On: agents over the hard limit are locked and get the lock text every turn. Off: one stronger hard reminder at the same limit |
+| Lock agents at / Hard reminder at (tokens) | 0 | The single hard limit; 0 = off (the reminder then uses the hard percent in Advanced). A warning shows when it is not above the soft limit |
+| Release lock after | 30 min / 10 lock messages | Fail-open caps; then plain reminders only (lock on) |
+| Hard reminder text | editable | Shown when the lock is off |
+| Lock text, Lock text (no stow_handoff) | editable | Shown when the lock is on. Placeholders `{tokens} {ceiling} {pct} {window} {compact} {orchDir} {task} {parent} {minutes}` |
+| Advanced (switch) | hidden | Soft and hard limit as % of window (legacy; used when the token field is 0), Compact at %, Window tokens, Providers, placeholders list |
 
 With the defaults, Claude Code compacts at 60% of 1M tokens (about 600k; Claude Code itself keeps a small buffer).
 

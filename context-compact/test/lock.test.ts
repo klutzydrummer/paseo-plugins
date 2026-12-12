@@ -39,7 +39,7 @@ test("soft: below rearms, at the token limit fires, then skips", () => {
 });
 
 test("hardTokens fires the hard nudge once; percent fallback for the unset limit", () => {
-  const s = mk({ hardTokens: 200_000 });
+  const s = mk({ hardTokens: 200_000, hardCeilingEnabled: false }); // lock off: the hard nudge is the one hard reminder
   assert.equal(classifyTokens(210_000, s, st(1)), "hard");
   assert.equal(classifyTokens(210_000, s, st(2)), "skip");
   // softTokens set, hardTokens unset: hard falls back to hardHandoffPct (75% of 1M = 750k, past compact 60% -> skip)
@@ -64,13 +64,13 @@ test("repeat by turns: re-sends soft after N turn ends", () => {
 
 test("repeat off (0) = once; no repeat after hard or at compact", () => {
   assert.equal(classifyTokens(500_000, mk(), st(1, 160_000, 99)), "skip");
-  const s = mk({ softRepeatTokens: 1, softRepeatTurns: 1, hardTokens: 200_000 });
+  const s = mk({ softRepeatTokens: 1, softRepeatTurns: 1, hardTokens: 200_000, hardCeilingEnabled: false });
   assert.equal(classifyTokens(300_000, s, st(2, 200_000, 9)), "skip");
   assert.equal(classifyTokens(650_000, s, st(1, 160_000, 9)), "skip");
 });
 
 test("legacy percent-only settings: identical to classifyPct at every level", () => {
-  const s = mk({ softTokens: 0, hardTokens: 0, handoffPct: 50, hardHandoffPct: 75, compactPct: 95, windowTokens: 160_000 });
+  const s = mk({ hardCeilingEnabled: false, softTokens: 0, hardTokens: 0, handoffPct: 50, hardHandoffPct: 75, compactPct: 95, windowTokens: 160_000 });
   for (const tokens of [0, 40_000, 79_000, 80_000, 100_000, 119_999, 120_000, 140_000, 152_000, 160_000])
     for (const level of [0, 1, 2] as const)
       assert.equal(classifyTokens(tokens, s, st(level)), classifyPct(contextPct(tokens, s.windowTokens), s, level), `${tokens}/${level}`);

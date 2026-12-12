@@ -36,7 +36,15 @@ All limits can be set in absolute tokens. A token value wins; `0` (the default) 
 
 Either repeat rule is enough. Repeats stop once the hard nudge has been sent and at or over `compactPct`. Everything re-arms when the context drops back under the soft limit. The soft and hard prompts accept `{pct}`, `{window}`, `{compact}` and `{tokens}`.
 
-Recommended for a soft 160k / ceiling 240k plan on a 1M window (not applied by default): `softTokens` 160000, `hardTokens` 200000, `hardCeilingTokens` 240000, `hardCeilingEnabled` on.
+Recommended for a soft 160k / ceiling 240k plan on a 1M window (not applied by default): `softTokens` 160000, `hardCeilingTokens` 240000, `hardCeilingEnabled` on.
+
+### One hard threshold
+
+The settings screen shows one hard limit. It is stored in both `hardCeilingTokens` and `hardTokens` (reads prefer `hardCeilingTokens`, else `hardTokens`), so flipping the lock switch never moves the number. With the lock on (flag on and a ceiling above 0) the lock's first directive is the hard message and the separate hard nudge never fires, so one crossing sends one message. With the lock off, the stronger hard reminder (`hardHandoffPrompt`) fires once at `hardTokens` (else `hardHandoffPct`), as before. A hard limit at or below the soft limit shows a warning beside the field.
+
+### Settings screen
+
+Auto-compaction (Enabled); Handoff before compaction (remind-at tokens, repeat choice, reminder text, one Save); Hard ceiling (lock switch, the hard limit, release caps, lock texts, or the hard reminder text when off, one Save); Advanced (shown by a switch: percent limits, Compact at %, Window tokens, Providers, one Save). Every text has Reset to default. The Paseo settings kit has no multi-line input, per-group save, collapsible group or reset-to-default, so these are built from its multi-line `TextInput`, a Save action per section, a "Show advanced" switch and a Reset action. Switches and the repeat dropdown save at once; typed fields save with their section's Save.
 
 ## Hard ceiling lock (optional, off by default)
 
