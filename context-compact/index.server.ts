@@ -12,7 +12,8 @@ import { createRotation, makeConfirmClear, pickSessionFile, startsWithClearMarke
 import { logFire, roleOf } from "./server/firelog";
 import { loadHandoffContext } from "./server/handoffcontext";
 import { compactEnv, contextCompactSettings, type ContextCompactSettings } from "./shared/settings";
-import { buildNudgeText, type NudgeLevel, classifyPct, contextPct, isNudgeEcho, providerMatches, turnEligible } from "./shared/decision";
+import { buildLockText, buildNudgeText, classifyTokens, contextPct, FRESH_NUDGE, isNudgeEcho, lockEligible, providerMatches, safeTask, turnEligible, type NudgeState } from "./shared/decision";
+import { createLock, createLockController } from "./shared/lock";
 
 // context-compact — Claude Code auto-compaction threshold for every Claude session Paseo opens, plus an optional
 // "update your notes before compaction" nudge.
@@ -50,6 +51,9 @@ const HOLD_DIR = path.join(PLUGIN_STATE_DIR, "hold");
 const TURNS_DIR = path.join(PLUGIN_STATE_DIR, "turns");
 const CLEAR_FIRST_FLAG = path.join(PLUGIN_STATE_DIR, "clear-first.json");
 const HOLD_POLL_MS = 5000;
+// Hard-ceiling lock markers, read by a PreToolUse hook outside this plugin (contract: shared/lock.ts).
+const LOCK_DIR = path.join(PLUGIN_STATE_DIR, "lock");
+const ORCH_ROOT = path.join(HOME, ".cache", "orch");
 
 async function listFiles(dir: string): Promise<string[]> {
   try {
@@ -218,7 +222,15 @@ async function waitIdle(paseo: any, agentId: string): Promise<void> {
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(contextCompactSettings);
-  const nudged = new Map<string, NudgeLevel>();
+  const nudged = new Map<string, NudgeState>();
+  // Lock markers (contract and fail-open rules: shared/lock.ts). The plugin owns the dir: every marker left by an
+  // earlier run is deleted now, before any hook runs.
+  const lockCtl = createLockController(createLock(fsNode, LOCK_DIR, Date.now), Date.now, (m) => console.log(`[context-compact] ${m}`));
+  try {
+    lockCtl.start();
+  } catch (error) {
+    console.error("[context-compact] clearing lock markers at start failed:", (error as Error)?.message ?? error);
+  }
   // Agents whose stow delivery (/clear -> idle -> text) is in flight. The /clear ends a turn, so turn_ended fires again
   // while the transcript is still the stale pre-clear one; a nudge check then would hit the fresh session.
   const delivering = new Set<string>();
@@ -300,8 +312,20 @@ export default function contribute(server: PluginServerContext) {
       console.error("[context-compact] writing the clear-first flag failed:", (error as Error)?.message ?? error);
     }
   }
+  // Lock upkeep (no SDK needed): a settings change or the ceiling flag turning off releases every lock at once, and a
+  // locked agent past its time cap releases even when no turn ends. Never throws.
+  async function lockPoll() {
+    try {
+      const s = await current();
+      if (!s) return;
+      if (!lockCtl.sync(s)) lockCtl.expireDue(s);
+    } catch (error) {
+      console.error("[context-compact] lock upkeep failed:", (error as Error)?.message ?? error);
+    }
+  }
   async function holdPoll() {
     writeFlag();
+    await lockPoll();
     try {
       rotation.sweepStale();
       if (!sdk) return; // no hook has carried a `paseo` yet: nothing can run; the request stays for the next poll
@@ -438,12 +462,17 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // A closed agent's labels are re-recorded by agent.open.before on resume, so dropping them here cannot lose data.
-  const removeClose = server.on("agent.closed", async ({ agent }) => labelStore.forget(agent.id));
+  const removeClose = server.on("agent.closed", async ({ agent }) => {
+    labelStore.forget(agent.id);
+    lockCtl.forget(agent.id, "agent closed");
+  });
 
   // agent.archive.after: the hold marker, stash and retry request of an archived agent go.
   const removeArchive = server.on("agent.archived", ({ agent }) => {
     try {
       rotation.forget(agent.id);
+      lockCtl.forget(agent.id, "agent archived");
+      nudged.delete(agent.id);
       turns.forget(agent.id);
       turnStarts.delete(agent.id);
     } catch (error) {
@@ -491,7 +520,10 @@ export default function contribute(server: PluginServerContext) {
         .onTurnEnded(agent.id, outcome.kind)
         .then((delivered) => {
           // The fresh context starts clean: re-arm. Not on failure, so the next nudge can still recover.
-          if (delivered) nudged.delete(agent.id);
+          if (delivered) {
+            nudged.delete(agent.id);
+            lockCtl.forget(agent.id, "handoff delivered, context cleared"); // the seeded agent must be free to work
+          }
         })
         .catch((error) =>
           console.error(`[context-compact] ${agent.id.slice(0, 8)} stow handoff failed:`, (error as Error)?.message ?? error),
@@ -502,7 +534,15 @@ export default function contribute(server: PluginServerContext) {
     if (delivering.has(agent.id) || rotation.busy(agent.id)) return; // the /clear's own turn end: stale transcript, no nudge check
     try {
       const s = await current();
-      if (!s || !turnEligible(s, labelStore.withLabels(agent), outcome.kind)) return;
+      if (!s) return;
+      const labelled = labelStore.withLabels(agent);
+      const nudgeOk = turnEligible(s, labelled, outcome.kind);
+      const lockOk = lockEligible(s, labelled, outcome.kind);
+      // A settings change or the flag turning off releases every lock before this turn is judged.
+      lockCtl.sync(s);
+      // Agent no longer eligible (e.g. flag off, label gone) while locked: release it so it is never stuck.
+      if (lockCtl.status.has(agent.id) && !lockEligible(s, labelled, "completed")) lockCtl.forget(agent.id, "lock disabled or agent ineligible");
+      if (!nudgeOk && !lockOk) return;
 
       const file = await transcriptFor(agent.id);
       if (!file) return;
@@ -511,22 +551,50 @@ export default function contribute(server: PluginServerContext) {
         await new Promise((r) => setTimeout(r, FLUSH_RETRY_MS));
         tokens = await lastContextTokens(file);
       }
+      // Unreadable count: no lock action and no nudge, as before (fail open).
       if (tokens === null) return;
       const pct = contextPct(tokens, s.windowTokens);
 
-      const verdict = classifyPct(pct, s, nudged.get(agent.id) ?? 0);
+      // Lock first: a locked agent gets the lock directive on EVERY turn end (never one-shot, and not suppressed by the
+      // echo guard: the previous directive is exactly what it answered). The directive is the floor: marker errors are
+      // caught inside the controller and never stop it. At a cap the lock ends and the plain nudges below take over.
+      if (lockOk || lockCtl.status.has(agent.id)) {
+        const task = safeTask(labelled.labels?.["studio.task"]);
+        const orchDir = task ? path.join(ORCH_ROOT, task) : ORCH_ROOT;
+        const stowAvail = s.enabled && s.providers.includes(agent.provider);
+        const parent = (agent as { parentAgentId?: string | null }).parentAgentId ?? null;
+        const out = lockCtl.turn(agent.id, tokens, s, { task, orchDir, stow: stowAvail, parent });
+        if (out.action === "unlock") nudged.delete(agent.id);
+        if (out.directive) {
+          if (out.action === "lock") console.log(`[context-compact] ${agent.id.slice(0, 8)} LOCKED at ${tokens} tokens (ceiling ${s.hardCeilingTokens})`);
+          await paseo.agents.ref(agent.id).send(buildLockText(s, { tokens, orchDir, task, parent, stow: stowAvail, minutes: out.minutes }), { activeTurnBehavior: "queue" });
+          await logFire({ agentId: agent.id, sessionId: path.basename(file, ".jsonl"), title: (agent as { title?: unknown }).title, verdict: out.action });
+          return;
+        }
+      }
+      if (!nudgeOk) return;
+
+      const prev = nudged.get(agent.id) ?? FRESH_NUDGE;
+      const st: NudgeState = prev.level >= 1 ? { ...prev, turns: prev.turns + 1 } : prev;
+      const verdict = classifyTokens(tokens, s, st);
       if (verdict === "rearm") {
         nudged.delete(agent.id); // compacted (or never got there): re-arm
         return;
       }
-      if (verdict === "skip") return;
+      if (verdict === "skip") {
+        if (st !== prev) nudged.set(agent.id, st);
+        return;
+      }
       // The nudge's own turn ends here too; it is covered by `nudged`, but never answer a nudge with a nudge.
       const timeline = await turnTimeline(paseo, agent.id, event.timeline, 50);
       const lastPrompt = [...timeline].reverse().find((item) => item.type === "user_message") as { text?: string } | undefined;
-      if (isNudgeEcho(lastPrompt?.text)) return;
+      if (isNudgeEcho(lastPrompt?.text)) {
+        if (st !== prev) nudged.set(agent.id, st);
+        return;
+      }
 
-      nudged.set(agent.id, verdict === "hard" ? 2 : 1);
-      await paseo.agents.ref(agent.id).send(buildNudgeText(s, pct, verdict), { activeTurnBehavior: "queue" });
+      nudged.set(agent.id, { level: verdict === "hard" ? 2 : 1, lastTokens: tokens, turns: 0 });
+      await paseo.agents.ref(agent.id).send(buildNudgeText(s, pct, verdict, tokens), { activeTurnBehavior: "queue" });
       await logFire({ agentId: agent.id, sessionId: path.basename(file, ".jsonl"), title: (agent as { title?: unknown }).title, verdict });
       console.log(`[context-compact] ${agent.id.slice(0, 8)} at ${pct}% (${tokens} tokens): ${verdict} handoff nudge sent`);
     } catch (error) {

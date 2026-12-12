@@ -23,6 +23,45 @@ Each fires at most once; both re-arm when the context drops back under `handoffP
 
 Both texts tell the agent to hand off by itself, without asking the user: write its state file and a handoff file, call `stow_handoff(<short pointer text>)` (the pointer says the handoff file is the source of truth and wins on conflict), then end its turn. Without `stow_handoff`, it writes the handoff file and reports the path to its parent (the user, if top level). A `handoffPrompt` already saved in the plugin settings overrides the soft default; a config without `hardHandoffPct` / `hardHandoffPrompt` gets their defaults.
 
+## Absolute limits and repeating reminders
+
+All limits can be set in absolute tokens. A token value wins; `0` (the default) falls back to the percent of `windowTokens`, so a config with only the percent keys behaves exactly as before. The settings schema only gained defaulted keys, so `version` stays 1 and `migrate` stays the identity.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `softTokens` | 0 | Soft reminder at this many tokens (0 = `handoffPct`) |
+| `hardTokens` | 0 | Hard nudge at this many tokens (0 = `hardHandoffPct`) |
+| `softRepeatTokens` | 0 | Re-send the soft reminder every N tokens past the last one (0 = once) |
+| `softRepeatTurns` | 0 | Re-send it every N eligible turn ends past the last one (0 = once) |
+
+Either repeat rule is enough. Repeats stop once the hard nudge has been sent and at or over `compactPct`. Everything re-arms when the context drops back under the soft limit. The soft and hard prompts accept `{pct}`, `{window}`, `{compact}` and `{tokens}`.
+
+Recommended for a soft 160k / ceiling 240k plan on a 1M window (not applied by default): `softTokens` 160000, `hardTokens` 200000, `hardCeilingTokens` 240000, `hardCeilingEnabled` on.
+
+## Hard ceiling lock (optional, off by default)
+
+With `hardCeilingEnabled` on and `hardCeilingTokens` > 0, an eligible agent (same rule as nudges: top-level, plus label opt-in MMs) that ends a turn at or over the ceiling is **locked**:
+
+- The plugin writes a marker and sends the lock directive (`lockPrompt`, or `lockPromptNoStow` when `stow_handoff` is unavailable) on **every** turn end while locked. It says: stop all other work, write the handoff/state files under the task's orch dir, call `stow_handoff(text)`, end the turn, everything else is denied. Without `stow_handoff` it says to write the handoff file and send one message to the parent. Placeholders: `{tokens} {ceiling} {pct} {window} {compact} {orchDir} {task} {parent} {minutes}`; `{minutes}` is the time left before the lock auto-releases.
+- The lock ends when the context falls under the soft limit (after the stowed handoff and `/clear`, or a compaction). Delivering a stowed handoff also releases it at once, so the re-seeded agent can work.
+- **A plugin cannot deny tool calls.** Denial is done by a separate PreToolUse hook in the user's Claude config hooks dir (built outside this plugin) that reads the marker. Without that hook installed the lock is only the directive. The hook can reuse the `lockPrompt` wording as its denial reason.
+
+**Fail open.** The directive is the floor; enforcement is best-effort on top. Every marker write or delete error is caught and logged and never suppresses the directive or throws out of the turn-end hook. An unreadable token count means no lock action. The lock also ends by itself after `lockMaxMinutes` (default 30) or `lockMaxTurns` lock directives (default 10), whichever comes first: the marker is deleted and the agent gets the plain soft/hard reminders until its context drops under the soft limit, then re-arms. All markers are deleted at plugin start, on any settings change (checked at turn end and every 5 s) and when `hardCeilingEnabled` turns off. An agent archived or closed loses its marker.
+
+### Marker contract (the hook depends on it exactly)
+
+`<state>/paseo-plugins/context-compact/lock/<agentId>.json` (`$XDG_STATE_HOME`, default `~/.local/state`), dir mode 0700, file 0600, written atomically (tmp + rename), agent id validated like the hold markers:
+
+```json
+{"epoch": 1765500000, "expires": 1765501800, "task": "my-task", "orchDir": "/home/u/.cache/orch/my-task", "stow": true, "parent": "<agent id>"}
+```
+
+- `epoch`: lock start, seconds; constant while locked. `expires`: `epoch + lockMaxMinutes*60`; does not slide. The hook must ignore a marker that is past `expires`, unreadable or malformed.
+- `task`: the agent's `studio.task` label if it is a plain slug, else `null`. `orchDir`: `~/.cache/orch/<task>` with a task, else `~/.cache/orch`. `stow`: `stow_handoff` is available to the agent. `parent`: parent agent id or `null`.
+- The marker is rewritten on every locked turn end (same `epoch`/`expires`), deleted on unlock, expiry, archive/close, and at start.
+
+Known limit: a plugin reload deletes all markers, and an agent still over the ceiling is locked again, with fresh caps, at its next turn end.
+
 ## Which agents are nudged
 
 Top-level agents always. A child agent (one with a parent) only if it carries an opt-in label: `nudgeLabelKey` = `nudgeLabelValue`, default `studio.role` = `mm` (e.g. a middle manager spawned with `--label studio.role=mm`). Children without that label (workers) are never nudged. Labels are not on the `agent.turn_ended` event, so the plugin records them from the `agent.open.before` request (create/resume/refresh/import) and looks them up at turn end; an agent whose labels were never recorded counts as unlabelled. An empty `nudgeLabelKey` turns the child opt-in off. Existing saved configs keep working: the new keys take their defaults.

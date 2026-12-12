@@ -13,7 +13,13 @@ Open Settings, then Plugins, then Context Compact.
 | Window tokens | 1,000,000 | Passed as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; the percentage applies to this window |
 | Providers | `claude` | Paseo providers whose sessions get these settings |
 | Nudge at % | 45 | Once a top-level agent's context passes this, it gets one prompt asking it to update its notes; 0 turns the nudge off |
-| Nudge text | editable | Placeholders `{pct}`, `{window}` and `{compact}` |
+| Nudge text | editable | Placeholders `{pct}`, `{window}`, `{compact}` and `{tokens}` |
+| Soft limit / hard nudge limit (tokens) | 0 | Absolute token limits; 0 uses the percent |
+| Repeat soft every N tokens / N turns | 0 | Re-send the soft reminder; 0 = once |
+| Hard ceiling enabled | off | Optional lock: an agent over the ceiling gets a lock directive every turn |
+| Ceiling (tokens) | 0 | The lock ceiling; 0 = none |
+| Lock auto-releases after | 30 min / 10 directives | Fail-open caps; then plain reminders only |
+| Lock text, Lock text (no stow_handoff) | editable | Placeholders `{tokens} {ceiling} {pct} {window} {compact} {orchDir} {task} {parent} {minutes}` |
 
 With the defaults, Claude Code compacts at 60% of 1M tokens (about 600k; Claude Code itself keeps a small buffer).
 
@@ -25,6 +31,10 @@ With the defaults, Claude Code compacts at 60% of 1M tokens (about 600k; Claude 
 - Agents also get a `stow_handoff(text)` tool. An agent calls it with a handoff note and ends its turn; the plugin then sends `/clear` to that agent, waits until it is idle, and sends the note as its next prompt. The note is used once, a second call replaces the first, and an empty note is rejected. This lets an agent restart from a clean context without you doing it by hand.
 
 ![An agent receives the nudge at 58%, saves its handoff and carries on (custom nudge text)](assets/nudge.png)
+
+## Hard ceiling lock
+
+Off by default. When on, an agent that ends a turn over the ceiling is told every turn to stop everything, write its handoff files, call `stow_handoff` and end the turn. The plugin writes a marker file per locked agent (`<state>/paseo-plugins/context-compact/lock/<agentId>.json`: `epoch`, `expires`, `task`, `orchDir`, `stow`, `parent`; see the README for the exact contract). A plugin cannot deny tool calls, so actual denial needs a separate PreToolUse hook in the Claude config hooks dir that reads that marker; without it the lock is a directive only. It fails open: marker errors never stop the directive, the lock auto-releases after 30 minutes or 10 directives, and every marker is deleted at plugin start, on a settings change and when the flag turns off.
 
 ## Limits
 

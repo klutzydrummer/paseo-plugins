@@ -43,7 +43,32 @@ export const ContextCompactSettingsSchema = z.object({
    * thresholdTokens (default 30000): plugins cannot read each other's settings, so this is its own copy with the same default.
    */
   clearFirstThresholdTokens: z.number().int().min(1).max(2_000_000).default(30_000),
-  /** Soft nudge text. {pct} {window} {compact} are substituted. */
+  /**
+   * Absolute token limits. 0 = unset: the limit falls back to handoffPct / hardHandoffPct of windowTokens, so a config
+   * with only the percent keys behaves exactly as before. A non-zero value wins over the percent.
+   */
+  softTokens: z.number().int().min(0).max(2_000_000).default(0),
+  hardTokens: z.number().int().min(0).max(2_000_000).default(0),
+  /** Re-send the soft reminder every N tokens past the last one (0 = once). Either repeat rule firing is enough. */
+  softRepeatTokens: z.number().int().min(0).max(2_000_000).default(0),
+  /** Re-send the soft reminder every N eligible turn ends since the last one (0 = once). */
+  softRepeatTurns: z.number().int().min(0).max(1000).default(0),
+  /**
+   * Optional hard ceiling LOCK (off by default). When on, an eligible agent that ends a turn at or over
+   * hardCeilingTokens is locked: a marker file is written and a lock directive is sent on EVERY turn end until its
+   * context drops under the soft limit. The plugin cannot deny tool calls itself; a separate PreToolUse hook in
+   * ~/.claude reads the marker (see README "Hard ceiling lock"). hardCeilingTokens 0 = no ceiling.
+   */
+  hardCeilingEnabled: z.boolean().default(false),
+  hardCeilingTokens: z.number().int().min(0).max(2_000_000).default(0),
+  /**
+   * Fail-open caps: a lock ends by itself after this many minutes or this many lock directives, whichever comes first.
+   * The marker is deleted (its `expires` also makes the hook ignore it) and the agent gets plain reminders only until
+   * its context drops under the soft limit and it re-arms.
+   */
+  lockMaxMinutes: z.number().int().min(1).max(1440).default(30),
+  lockMaxTurns: z.number().int().min(1).max(1000).default(10),
+  /** Soft nudge text. {pct} {window} {compact} {tokens} are substituted. */
   handoffPrompt: z
     .string()
     .default(
@@ -62,6 +87,30 @@ export const ContextCompactSettingsSchema = z.object({
         "stow_handoff(<short pointer text>) saying the handoff file is the source of truth and wins on any " +
         "conflict, then end your turn. If stow_handoff is unavailable, write the handoff file and report its path " +
         "to your parent (the user, if you are top level).",
+    ),
+  /**
+   * Lock directive, sent on every turn end while locked. {tokens} {ceiling} {pct} {window} {compact} {orchDir} {task}
+   * {parent} {minutes} are substituted. Used when the agent has stow_handoff; lockPromptNoStow otherwise.
+   */
+  lockPrompt: z
+    .string()
+    .default(
+      "[context-compact] LOCKED: your context is {tokens} tokens, over the hard ceiling of {ceiling}. STOP ALL OTHER " +
+        "WORK NOW: do not start, continue or finish anything else. Do exactly this and nothing else: (1) write or " +
+        "update your handoff file and your state files under {orchDir}; (2) call stow_handoff(<short pointer text>) " +
+        "saying the handoff file is the source of truth and wins on any conflict; (3) end your turn. Only those " +
+        "actions are permitted. Every other tool call is denied until your context is cleared; this lock " +
+        "auto-releases in {minutes} min. Do not ask the user.",
+    ),
+  /** Lock directive for an agent without stow_handoff (same substitutions). */
+  lockPromptNoStow: z
+    .string()
+    .default(
+      "[context-compact] LOCKED: your context is {tokens} tokens, over the hard ceiling of {ceiling}. STOP ALL OTHER " +
+        "WORK NOW: do not start, continue or finish anything else. Do exactly this and nothing else: (1) write or " +
+        "update your handoff file and your state files under {orchDir}; (2) send ONE message to your parent " +
+        "({parent}) giving the handoff file path; (3) end your turn. Only those actions are permitted. Every other " +
+        "tool call is denied until your context is cleared; this lock auto-releases in {minutes} min. Do not ask the user.",
     ),
 });
 
