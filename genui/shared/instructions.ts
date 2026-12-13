@@ -23,7 +23,7 @@ export const REFERENCE_GROUPS: readonly ComponentGroup[] = ["Layout", "Content",
 export const REFERENCE_MORE_GROUPS: readonly ComponentGroup[] = ["Inputs", "Widgets", "Media", "Dev", "Manage"];
 
 export const UI_REFERENCE = `# Inline UI reference
-The \`\`\`ui language used by the Inline UI section below.
+The ui spec language: the \`spec\` argument of the render_ui tool (see the Inline UI section below).
 Syntax: one statement per line. \`$x = 8\` is state inputs bind to; \`name = expr\` names a value and \`f = (a, b) => expr\` a function; each bare expression renders. JS expressions incl. ** ?: ?? ?. ...spread, destructuring, \`x => { const y = ...; return y }\`, \`\${x}\`, the common list and text methods, Math.*, Object.keys/entries, Number(), String(), JSON.stringify; plus round(x, d), fmt(x, d), sum, Load(path). No if, for or reassignment. Named args go last: Slider($n, 0, 10, label: "N").
 Components (? optional; tone: neutral|good|warn|bad|info if meaningful; more in the next section):
 ${componentLines(REFERENCE_GROUPS)}
@@ -58,7 +58,7 @@ Replies here are read in Paseo, which draws these components; pasted output, a m
 - a plan for work not started (asked for one, or you want approval) → Plan(steps)
 - a choice between options → Decision(options, criteria); how long work takes → Estimate(tasks); workstream health → Status(items); dated phases → Roadmap(items)
 ${componentLines(["Evidence"])}
-Examples:
+Examples (spec arguments for render_ui, not reply text):
 \`\`\`ui
 Card("npm run build fails", [Logs(Load("$BB_THREAD_STORAGE/build.log"), "npm run build", 2), Findings(Load("$BB_THREAD_STORAGE/tsc.txt"))])
 \`\`\`
@@ -80,7 +80,7 @@ This chat renders ui specs (from render_ui) and \`\`\`app code blocks as live UI
 Send every ui spec through the mcp__paseo__render_ui tool: pass the spec (no \`\`\` fence) as \`spec\` and the one plain answer sentence as \`answer\`. Never write a \`\`\`ui fence in a reply: it shows as plain code. render_ui checks the spec first; if it returns errors, fix them and call it again without mentioning them. \`\`\`app has no tool, so \`\`\`app blocks stay in the reply.
 Use render_ui instead of a markdown table, a comparison of options, a plan (dated items on a Calendar, status or effort as Steps), a series of numbers (chart it), a list of changed files or commits (Changes(), Changes(sha), Commits(), PullRequest() read them from Paseo), or pasted output: save it to $BB_THREAD_STORAGE and Load it into its component (Inline UI for code work, above). For a calculation (how much, what if), make the user's numbers sliders and a list of items with amounts an EditableTable, and compute the result live. To let the user pick, give buttons; to ask more than one question, one Form; never a question tool or a numbered list. When you explain how something works (a flow, a request path, a lifecycle), put it in a render_ui spec, even when asked to be brief: a Diagram of the flow, the steps as Steps({title, detail}) instead of a numbered list in prose, and Snippets of the key lines; file:line references go in the step details. When the user asks to see code or where something is, answer with a Snippet of those lines; to see an image file, an Image. The user never sees what your tools read: a file or image you opened is not on their screen, and pasted code drifts. Open the reply with one plain sentence that gives the answer (previews show only text); the UI carries the rest, so never restate it.
 Match the content: a trip, places or a route → a Map of the stops, beside any day-by-day plan; a physical thing with parts → Hotspots on its image; a worked solution → Walkthrough; products or places → Entity cards in a Grid, the pages you read → Sources; activity per day → CalendarHeatmap; shares of a whole → SegmentedBar; a funnel → Chart("funnel"); colours → Swatches; picture options → OptionCards. Give a Diagram's key nodes details (text or a Snippet) so a click explains them. When the next steps are questions, end with FollowUps.
-Wrap each UI in one Card. Examples (each fence below is the \`spec\` argument for render_ui, not something to write in a reply):
+Wrap each UI in one Card. Examples: each <spec> element below is the \`spec\` argument you pass to render_ui. Never type one into a reply, and never wrap a spec in a \`\`\`ui fence:
 \`\`\`ui
 $seats = 10
 $plan = "Pro"
@@ -134,6 +134,11 @@ export const WEB_LOOKUPS_OFF =
 
 export const AGENT_INSTRUCTIONS_WEB_OFF = AGENT_INSTRUCTIONS.replace(MAP_EXAMPLE, WEB_LOOKUPS_OFF);
 
+/** Examples are written as ```ui for readability here; the delivered text shows them as <spec> elements, so no ```ui fence is in front of the agent to copy. */
+export function unfenceSpecs(text: string): string {
+  return text.replace(/```ui\n([\s\S]*?)\n```/g, "<spec>\n$1\n</spec>");
+}
+
 export const GENUI_MARKER = "[paseo-plugin-genui]";
 
 export function buildFullInstructions(webLookups: boolean, extraFolders: readonly string[] = []): string {
@@ -144,5 +149,7 @@ export function buildFullInstructions(webLookups: boolean, extraFolders: readonl
     UI_REFERENCE_MORE,
     CODE_WORK_INSTRUCTIONS,
     webLookups ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF,
-  ].join("\n\n");
+  ]
+    .map(unfenceSpecs)
+    .join("\n\n");
 }
