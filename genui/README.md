@@ -28,7 +28,7 @@ Requires Paseo 0.14.0 or later.
 
 ## What an answer looks like
 
-The agent writes a UI spec as a ```ui block in its reply, after a plain answer sentence. If a block fails, the plugin asks the agent once to fix it. Agents can also pass a spec and a one-sentence answer to the optional `render_ui` tool, which checks the spec first and adds the card only when it renders; the plugin shows the answer as text above the card. Agents used UI far more often with blocks than with the tool, so blocks are the default.
+Agents send a UI spec and a one-sentence answer to the `render_ui` tool, which checks the spec first and adds the card only when it renders; the plugin shows the answer as text above the card. Agents are told never to write a ui fence in a reply. A ui block that still arrives is rendered by the timeline transformer, and if it fails the agent is asked once to fix it. App blocks stay in the reply.
 
 A spec looks like this:
 
